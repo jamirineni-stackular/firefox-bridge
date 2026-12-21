@@ -20,7 +20,7 @@ import { HOST_NAME, EXTENSION_ID } from '../shared/framing.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const uninstall = process.argv.includes('--uninstall');
 const withClaude = !process.argv.includes('--no-claude');
-const ADDON_URL = 'https://addons.mozilla.org/firefox/addon/fox-bridge-for-claude-code/';
+const ADDON_URL = 'https://addons.mozilla.org/firefox/addon/fox-bridge-claude-code/';
 
 // Runs the claude CLI; on Windows it may be a .cmd shim, which needs a shell.
 function claude(args) {

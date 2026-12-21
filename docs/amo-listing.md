@@ -9,7 +9,7 @@ Fox Bridge for Claude Code
 
 ## URL slug
 
-fox-bridge-for-claude-code
+fox-bridge-claude-code
 
 ## Summary (250 characters at most)
 

@@ -14,7 +14,7 @@ affiliated with, or endorsed by, Anthropic or Mozilla.
 
 You need Firefox 140 or later, Node.js 20 or later, and Claude Code.
 
-1. **Add the Firefox add-on**: [Fox Bridge for Claude Code](https://addons.mozilla.org/firefox/addon/fox-bridge-for-claude-code/)
+1. **Add the Firefox add-on**: [Fox Bridge for Claude Code](https://addons.mozilla.org/firefox/addon/fox-bridge-claude-code/)
    on Firefox Add-ons.
 2. **Get this repository** (`git clone https://github.com/jamirineni-stackular/firefox-bridge`
    or download the ZIP) and keep the folder where it is: Firefox runs the helper from it.

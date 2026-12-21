@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Claudezilla native host. Firefox starts it when the extension connects (native
+// Fox Bridge native host. Firefox starts it when the extension connects (native
 // messaging) and stops it by closing stdin. It listens on a local pipe and relays
 // requests from any number of MCP servers (one per Claude Code session) to the
 // extension, and the replies back.

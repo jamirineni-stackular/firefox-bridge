@@ -28,7 +28,7 @@
     </style>
   </head>
   <body>
-    <h1><img src="icons/icon.svg" alt="" /> Claudezilla</h1>
+    <h1><img src="icons/icon.svg" alt="" /> Fox Bridge</h1>
     <div class="pair hidden" id="pair">
       <p id="pairText"></p>
       <div class="btns">
@@ -46,6 +46,7 @@
       <label>Where Claude may act</label>
       <div class="radio"><input type="radio" name="mode" id="modeAct" value="act" /><span>On any site, without asking</span></div>
       <div class="radio"><input type="radio" name="mode" id="modeAsk" value="ask" /><span>Ask me in the page before Claude acts on a site I haven't allowed</span></div>
+      <div class="radio" style="margin-top:10px"><input type="checkbox" id="allowJs" /><span>Let Claude run JavaScript in pages (the <code>javascript_tool</code> tool: useful for debugging and calling a site's APIs, and able to do anything the page can)</span></div>
       <label for="blocked">Blocked sites: Claude never acts on these</label>
       <textarea id="blocked" placeholder="mybank.com&#10;*.paypal.com"></textarea>
       <p class="hint">One per line. A site also covers its subdomains.</p>

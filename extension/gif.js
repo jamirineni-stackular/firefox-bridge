@@ -1,11 +1,11 @@
 'use strict';
-// Claudezilla GIF export (gif_creator). Draws the recorded frames with optional
+// Fox Bridge GIF export (gif_creator). Draws the recorded frames with optional
 // overlays (click circles, drag arrows, action labels, a progress bar, a watermark),
 // builds one 256-colour palette from all of them and writes an animated GIF89a.
 // Plain JavaScript, no dependencies, runs in the background page.
 
-/* exported ClaudezillaGif */
-const ClaudezillaGif = (() => {
+/* exported FoxBridgeGif */
+const FoxBridgeGif = (() => {
   const ACCENT = [217, 119, 87];
   const MAX_WIDTH = 800;
 

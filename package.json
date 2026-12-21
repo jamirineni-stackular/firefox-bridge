@@ -1,8 +1,8 @@
 {
   "name": "fox-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Firefox extension + MCP server that lets Claude Code drive Firefox, including Multi-Account Containers",
+  "description": "Fox Bridge for Claude Code: a Firefox add-on and MCP server that let Claude Code drive Firefox, including Multi-Account Containers",
   "type": "module",
   "engines": { "node": ">=20" },
   "scripts": {
@@ -12,5 +12,6 @@
     "lint": "npx --yes web-ext@8 lint --source-dir extension",
     "build": "npx --yes web-ext@8 build --source-dir extension --artifacts-dir dist --overwrite-dest",
     "sign": "npx --yes web-ext@8 sign --channel=unlisted --source-dir extension --artifacts-dir dist"
-  }
+  },
+  "license": "MIT"
 }

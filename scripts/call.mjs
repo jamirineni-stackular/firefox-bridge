@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Calls one Claudezilla tool from the command line, for a Claude Code session that
+// Calls one Fox Bridge tool from the command line, for a Claude Code session that
 // started before the `firefox` MCP server was added (it has no mcp__firefox__* tools).
 //
 //   node scripts/call.mjs --list
@@ -7,7 +7,7 @@
 //
 // Each run is a new client, so it has no current tab: pass tabId (from tabs_create or
 // tabs_context) to every tool that acts on a tab. Images are saved to --out (default:
-// <temp>/claudezilla) and their paths printed. Exit code 1 when the tool reports an error.
+// <temp>/fox-bridge) and their paths printed. Exit code 1 when the tool reports an error.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,7 +18,7 @@ import { TOOLS } from '../mcp/tools.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
 const outIdx = argv.indexOf('--out');
-const outDir = outIdx >= 0 ? argv.splice(outIdx, 2)[1] : path.join(os.tmpdir(), 'claudezilla');
+const outDir = outIdx >= 0 ? argv.splice(outIdx, 2)[1] : path.join(os.tmpdir(), 'fox-bridge');
 
 if (!argv.length || argv[0] === '--help' || argv[0] === '-h') {
   console.log('Usage: node scripts/call.mjs --list | <tool> [\'<json arguments>\'] [--out <dir>]');
@@ -66,7 +66,7 @@ const rpc = (method, params) =>
     server.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
   });
 
-await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claudezilla-cli', version: '1' } });
+await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fox-bridge-cli', version: '1' } });
 const reply = await rpc('tools/call', { name, arguments: args });
 const result = reply.result || { isError: true, content: [{ type: 'text', text: JSON.stringify(reply.error) }] };
 let n = 0;

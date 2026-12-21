@@ -1,5 +1,5 @@
 'use strict';
-// Claudezilla background page. Holds the native-messaging port to the host, runs
+// Fox Bridge background page. Holds the native-messaging port to the host, runs
 // commands from Claude Code sessions, and keeps per-tab state (screenshot scale,
 // network log). Page work happens in content.js.
 
@@ -36,6 +36,9 @@ const pairing = { pending: null }; // a switch_browser request waiting for the u
 // before acting on a site not yet allowed. Blocked sites are never acted on.
 const sites = { mode: 'act', blocked: [], allowed: [] };
 let browserName = '';
+// javascript_tool runs code the add-on doesn't contain, so it is opt-in (toolbar
+// Settings). Installs from before 0.3.0 and temporary (developer) installs keep it on.
+let allowJs = false;
 
 // ---- connection --------------------------------------------------------------
 
@@ -110,8 +113,8 @@ async function runCommand(msg) {
     if (state.paused && msg.method !== 'session_hello') {
       throw new Error(
         state.pauseReason === 'stop'
-          ? 'The user pressed "Stop Claude" in Firefox. Stop working in the browser and ask the user how to continue; they resume Claudezilla from its toolbar button.'
-          : 'Claudezilla is paused in Firefox. Ask the user to resume it from the Claudezilla toolbar button.',
+          ? 'The user pressed "Stop Claude" in Firefox. Stop working in the browser and ask the user how to continue; they resume Fox Bridge from its toolbar button.'
+          : 'Fox Bridge is paused in Firefox. Ask the user to resume it from the Fox Bridge toolbar button.',
       );
     }
     const fn = COMMANDS[msg.method];
@@ -130,7 +133,7 @@ async function runCommand(msg) {
 function badge() {
   let label = '';
   let color = '#6b7280';
-  let title = 'Claudezilla: ';
+  let title = 'Fox Bridge: ';
   if (pairing.pending) {
     label = '?';
     color = '#d97757';
@@ -239,7 +242,7 @@ function touch(tab, client, summary) {
   browser.tabs.sendMessage(tab.id, { op: 'presence', label: sessionLabel(client), summary }, { frameId: 0 }).catch(() => {});
 }
 
-// Screenshots and GIF frames are taken without Claudezilla's own overlay.
+// Screenshots and GIF frames are taken without Fox Bridge's own overlay.
 async function withoutOverlay(tabId, fn) {
   await Promise.race([browser.tabs.sendMessage(tabId, { op: 'presence_hide' }).catch(() => {}), sleep(500)]);
   await sleep(30);
@@ -356,7 +359,7 @@ const isAllowed = (host) => !!host && sites.allowed.some((p) => siteMatch(host, 
 function blockCheck(url) {
   const host = hostOf(url);
   if (isBlocked(host)) {
-    throw new Error(`The user blocked Claudezilla on ${host}. Don't work on this site: ask the user to do this step themselves.`);
+    throw new Error(`The user blocked Fox Bridge on ${host}. Don't work on this site: ask the user to do this step themselves.`);
   }
 }
 
@@ -387,7 +390,7 @@ async function checkSite(tab, client) {
   }
   if (answer === 'deny') throw new Error(`The user declined to let Claude act on ${host}.`);
   throw new Error(
-    `The user didn't answer the request to act on ${host} (${answer}). Ask them in chat; they can also allow sites from the Claudezilla toolbar button.`,
+    `The user didn't answer the request to act on ${host} (${answer}). Ask them in chat; they can also allow sites from the Fox Bridge toolbar button.`,
   );
 }
 
@@ -423,7 +426,7 @@ function finishBanner(tabId, answer) {
 function notify(title, message, tabId) {
   if (!browser.notifications) return;
   browser.notifications
-    .create(`claudezilla-${tabId ?? 'x'}-${Date.now()}`, { type: 'basic', title, message: String(message).slice(0, 300), iconUrl: 'icons/icon-96.png' })
+    .create(`foxbridge-${tabId ?? 'x'}-${Date.now()}`, { type: 'basic', title, message: String(message).slice(0, 300), iconUrl: 'icons/icon-96.png' })
     .catch(() => {});
 }
 
@@ -1117,6 +1120,11 @@ const COMMANDS = {
 
   async javascript_tool({ text: code, world = 'page', tabId }, client) {
     if (!code) throw new Error('text (the code) is required.');
+    if (!allowJs) {
+      throw new Error(
+        'Running JavaScript is turned off in Fox Bridge. Ask the user to tick "Let Claude run JavaScript in pages" in Settings under the Fox Bridge toolbar button, or use read_page, find, get_page_text and read_network_requests instead.',
+      );
+    }
     const tab = await getTab({ tabId }, client);
     let note = '';
     if (world !== 'isolated') {
@@ -1189,7 +1197,7 @@ const COMMANDS = {
     let list = network.get(tab.id) || [];
     if (urlPattern) list = list.filter((r) => r.url.includes(urlPattern));
     list = list.slice(-limit);
-    const out = list.map(line).join('\n') || 'No requests recorded for this tab since Claudezilla started.';
+    const out = list.map(line).join('\n') || 'No requests recorded for this tab since Fox Bridge started.';
     if (clear) network.set(tab.id, []);
     return out;
   },
@@ -1240,7 +1248,7 @@ const COMMANDS = {
         return `Discarded the frames${rec.on ? '; still recording' : ''}.`;
       case 'export': {
         if (!rec.frames.length) throw new Error('No frames recorded. start_recording, act, then export.');
-        const { bytes, width, height } = await ClaudezillaGif.encode(rec.frames, options || {});
+        const { bytes, width, height } = await FoxBridgeGif.encode(rec.frames, options || {});
         const name = filename || `recording-${new Date().toISOString().replace(/[:.]/g, '-')}.gif`;
         return {
           content: [{ type: 'text', text: `GIF of ${rec.frames.length} frame(s), ${width}x${height}, ${Math.round(bytes.length / 1024)} KB.` }],
@@ -1299,7 +1307,7 @@ const COMMANDS = {
       badge();
       notify(
         'Claude Code wants to use this Firefox',
-        `${label ? `"${label}"` : 'A Claude Code session'} asks to use this Firefox. Click the Claudezilla toolbar button to answer.`,
+        `${label ? `"${label}"` : 'A Claude Code session'} asks to use this Firefox. Click the Fox Bridge toolbar button to answer.`,
       );
     });
     if (answer !== 'accept') throw new Error(`Not chosen (${answer}).`);
@@ -1317,6 +1325,7 @@ function popupState() {
     name: displayName(),
     customName: browserName,
     sites,
+    allowJs,
     pairing: pairing.pending ? { label: pairing.pending.label } : null,
     sessions: [...sessions.values()].map((x) => x.label || 'Claude'),
   };
@@ -1365,7 +1374,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     sites.mode = msg.mode === 'ask' ? 'ask' : 'act';
     sites.blocked = list(msg.blocked);
     sites.allowed = list(msg.allowed);
-    browser.storage.local.set({ sites });
+    if (typeof msg.allowJs === 'boolean') allowJs = msg.allowJs;
+    browser.storage.local.set({ sites, allowJs });
     return Promise.resolve(popupState());
   }
   if (msg.type === 'popup:name') {
@@ -1379,7 +1389,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
 if (browser.notifications) {
   browser.notifications.onClicked.addListener(async (id) => {
-    const m = /^claudezilla-(\d+)-/.exec(id);
+    const m = /^foxbridge-(\d+)-/.exec(id);
     if (!m) return;
     const tab = await browser.tabs.get(Number(m[1])).catch(() => null);
     if (!tab) return;
@@ -1536,7 +1546,19 @@ browser.webRequest.onErrorOccurred.addListener((d) => {
   requests.delete(d.requestId);
 }, ALL);
 
-browser.storage.local.get(['paused', 'pauseReason', 'sites', 'browserName']).then((v) => {
+browser.runtime.onInstalled.addListener(({ reason, previousVersion, temporary }) => {
+  const older = (v) => {
+    const [a = 0, b = 0] = String(v || '0').split('.').map(Number);
+    return a === 0 && b < 3;
+  };
+  if (temporary || (reason === 'update' && older(previousVersion))) {
+    allowJs = true;
+    browser.storage.local.set({ allowJs: true });
+  }
+});
+
+browser.storage.local.get(['paused', 'pauseReason', 'sites', 'browserName', 'allowJs']).then((v) => {
+  if (typeof v.allowJs === 'boolean') allowJs = allowJs || v.allowJs;
   state.paused = !!v.paused;
   state.pauseReason = v.pauseReason || (v.paused ? 'toolbar' : '');
   if (v.sites) {

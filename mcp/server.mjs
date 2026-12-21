@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Claudezilla MCP server (stdio). Claude Code starts one per session; it connects to
+// Fox Bridge MCP server (stdio). Claude Code starts one per session; it connects to
 // the native host's pipe, which Firefox keeps open while the extension runs.
 import net from 'node:net';
 import os from 'node:os';
@@ -11,10 +11,10 @@ import { TOOLS, INSTRUCTIONS, timeoutFor, LOCAL_TOOLS } from './tools.mjs';
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_UPLOAD = 20 * 1024 * 1024;
-const OUT_DIR = path.join(os.tmpdir(), 'claudezilla');
+const OUT_DIR = path.join(os.tmpdir(), 'fox-bridge');
 // ---- the session's name ---------------------------------------------------------
 // Names this session's tab group in Firefox ("Claude · <label>"). In order:
-// CLAUDEZILLA_SESSION_NAME, the Claude Code session's own title, the project folder.
+// FOX_BRIDGE_SESSION_NAME, the Claude Code session's own title, the project folder.
 // Claude Code passes its session id; the session's record (<config>/projects/*/<id>.jsonl)
 // carries "custom-title" entries, and only those are read. The title usually appears
 // after the session starts, so it is re-read (at most every 15 s) and the group renamed.
@@ -67,13 +67,13 @@ function sessionTitle() {
 }
 
 function sessionLabel() {
-  if (process.env.CLAUDEZILLA_SESSION_NAME) return process.env.CLAUDEZILLA_SESSION_NAME;
+  if (process.env.FOX_BRIDGE_SESSION_NAME || process.env.CLAUDEZILLA_SESSION_NAME) return process.env.FOX_BRIDGE_SESSION_NAME || process.env.CLAUDEZILLA_SESSION_NAME;
   return sessionTitle() || FOLDER_LABEL;
 }
 
 // Rename the group when the session's title has appeared or changed.
 async function refreshLabel() {
-  if (namedByTool || process.env.CLAUDEZILLA_SESSION_NAME || !sock || sock.destroyed) return;
+  if (namedByTool || process.env.FOX_BRIDGE_SESSION_NAME || process.env.CLAUDEZILLA_SESSION_NAME || !sock || sock.destroyed) return;
   if (Date.now() - titleCheckedAt < 15000) return;
   titleCheckedAt = Date.now();
   const label = sessionLabel();
@@ -93,7 +93,7 @@ const waiting = new Map();
 
 function notRunning(err) {
   return new Error(
-    'Firefox is not connected. Start Firefox with the Claudezilla extension loaded ' +
+    'Firefox is not connected. Start Firefox with the Fox Bridge extension loaded ' +
       '(scripts/dev-firefox.mjs for the test profile), and check that the native host is registered ' +
       `(node scripts/install.mjs). Detail: ${err.code || err.message}`,
   );
@@ -200,10 +200,10 @@ function browsers() {
 
 async function listConnectedBrowsers() {
   const list = browsers();
-  if (!list.length) return 'No Firefox with Claudezilla is running on this computer.';
+  if (!list.length) return 'No Firefox with Fox Bridge is running on this computer.';
   const lines = list.map((b) => {
     const inUse = sockPipe ? b.pipe === sockPipe : target ? b.pipe === target.pipe : !!b.primary;
-    return `deviceId=${b.pid} name="${b.name || 'Firefox'}" platform=${b.platform || process.platform} onThisComputer=true${b.version ? ` claudezilla=${b.version}` : ''}${inUse ? ' [inUse]' : ''}`;
+    return `deviceId=${b.pid} name="${b.name || 'Firefox'}" platform=${b.platform || process.platform} onThisComputer=true${b.version ? ` version=${b.version}` : ''}${inUse ? ' [inUse]' : ''}`;
   });
   return lines.join('\n');
 }
@@ -220,7 +220,7 @@ async function selectBrowser({ deviceId }) {
 // Ask every running Firefox; the one where the user clicks "Use this Firefox" wins.
 async function switchBrowser() {
   const list = browsers();
-  if (!list.length) throw new Error('No Firefox with Claudezilla is running on this computer.');
+  if (!list.length) throw new Error('No Firefox with Fox Bridge is running on this computer.');
   const opened = [];
   const ask = (b) =>
     new Promise((resolve, reject) => {
@@ -283,7 +283,7 @@ async function withFiles(args) {
   return { ...rest, files };
 }
 
-// Writes a file to disk: an absolute name as given, else under <temp>/claudezilla.
+// Writes a file to disk: an absolute name as given, else under <temp>/fox-bridge.
 async function saveFile(name, base64) {
   const file = path.isAbsolute(name) ? name : path.join(OUT_DIR, path.basename(name));
   await fs.mkdir(path.dirname(file), { recursive: true });

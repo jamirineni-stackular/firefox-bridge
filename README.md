@@ -1,4 +1,4 @@
-# Claudezilla
+# Fox Bridge for Claude Code
 
 Lets Claude Code drive Firefox the way Claude in Chrome drives Chrome, with
 **Multi-Account Containers** built in: Claude can list your containers, open a tab in
@@ -7,8 +7,31 @@ container every tab is in. Several Claude Code sessions can share one Firefox, e
 its own named tab group, and you see where Claude is acting: its cursor, a glow around
 the tab and a Stop button.
 
-No dependencies and no build step: plain JavaScript and Node 20+. Not affiliated
-with Anthropic or Mozilla.
+No dependencies and no build step: plain JavaScript and Node 20+. MIT licensed. Not
+affiliated with, or endorsed by, Anthropic or Mozilla.
+
+## Install
+
+You need Firefox 140 or later, Node.js 20 or later, and Claude Code.
+
+1. **Add the Firefox add-on**: [Fox Bridge for Claude Code](https://addons.mozilla.org/firefox/addon/fox-bridge-for-claude-code/)
+   on Firefox Add-ons.
+2. **Get this repository** (`git clone https://github.com/jamirineni-stackular/firefox-bridge`
+   or download the ZIP) and keep the folder where it is: Firefox runs the helper from it.
+3. **Run the setup** in a terminal, from that folder:
+
+   ```powershell
+   node scripts/install.mjs
+   ```
+
+   It registers the helper with Firefox (on Windows, a per-user registry key; on macOS
+   and Linux, a file in Firefox's native-messaging folder) and adds the `firefox` MCP
+   server to Claude Code for all your projects. In the Claude desktop app, run it in the
+   Terminal panel, not through Claude's Bash tool: the app keeps a private copy of the
+   registry for processes it starts, which Firefox can't see.
+4. **Restart Firefox**, then start a new Claude Code session: it has `mcp__firefox__*` tools.
+
+`node scripts/install.mjs --uninstall` removes both registrations.
 
 ## How it works
 
@@ -20,12 +43,12 @@ Claude Code ──stdio MCP──> mcp/server.mjs ──local pipe──> host/n
 - Firefox starts the native host when the extension loads; the host listens on
   `\\.\pipe\fox-bridge-<user>` (a Unix socket on macOS and Linux) and exits with Firefox.
   A second Firefox (another profile) listens on a pipe of its own. Each host records
-  itself in `~/.claudezilla/browsers`, which is how sessions list and pick browsers.
+  itself in `~/.fox-bridge/browsers`, which is how sessions list and pick browsers.
 - Each Claude Code session runs its own MCP server, which connects to that pipe. It
   names the session's tab group after the Claude Code session's title, which it reads
   from the session's own record (`~/.claude/projects/*/<session id>.jsonl`, the
   "custom-title" entries only), and follows it when the title changes. Before a title
-  exists it uses the project folder; `CLAUDEZILLA_SESSION_NAME` overrides both.
+  exists it uses the project folder; `FOX_BRIDGE_SESSION_NAME` overrides both.
 - The extension runs each command: tabs, containers, screenshots and GIFs in the
   background page; reading the page, simulating input and the in-page indicator in a
   content script in every frame.
@@ -63,7 +86,7 @@ tool falls back to your own active tab. Screenshot pixels are the click coordina
   outline the field.
 - **A glow around the tab and a bar at the bottom** ("Claude is working · <session>",
   or what the action does) while a session works, with a **Stop Claude** button.
-  Stop pauses Claudezilla: every session gets "the user pressed Stop" until you resume
+  Stop pauses Fox Bridge: every session gets "the user pressed Stop" until you resume
   it from the toolbar button. Only real clicks count; a page can't press it.
 - **Named tab groups**: each session's tabs go into its own coloured group named after
   the Claude Code session that opened them, e.g. "Claude · Firefox extension for Claude".
@@ -79,12 +102,15 @@ Code sessions are connected), a **Pause** switch, and **Settings**:
 - **Where Claude may act**: on any site without asking (the default), or ask in the
   page before acting on a site you haven't allowed.
 - **Blocked sites**: Claude never acts on these (a site covers its subdomains).
+- **Let Claude run JavaScript in pages**: off for new installs. `javascript_tool` runs
+  code Claude writes inside the page, which can do anything the page can; turn it on for
+  debugging or calling a site's APIs.
 - **Name of this browser**, shown to Claude when several are connected.
 - A request from `switch_browser` shows here as "Use this Firefox".
 
 ## Signing in and password managers
 
-Claude never types passwords, and Claudezilla never shows them: `read_page` reports a
+Claude never types passwords, and Fox Bridge never shows them: `read_page` reports a
 filled password field as `value=(hidden)`, and marks fields Firefox autofilled as
 `autofilled`. Extensions can't read Firefox's saved passwords or trigger another
 add-on's autofill, so sign-ins work like this:
@@ -100,7 +126,7 @@ persists; choose "stay signed in" where offered.
 
 ## Claude in Chrome feature inventory
 
-| Claude in Chrome | Claudezilla |
+| Claude in Chrome | Fox Bridge |
 | --- | --- |
 | `tabs_context_mcp {createIfEmpty}` (the session's tab group) | `tabs_context {createIfEmpty}`: all tabs, this session's group first |
 | `tabs_create_mcp`, `tabs_close_mcp` | `tabs_create` (plus `url`, `container`), `tabs_close`, `tabs_select` |
@@ -121,53 +147,27 @@ persists; choose "stay signed in" where offered.
 | Containers | Only here: `containers_list`, `containers_create`, `container` on tabs |
 | Side-panel chat, shortcuts, scheduled tasks | Not in the browser: Claude Code is the chat, and scheduling is Claude Code's |
 
-## Set up
+## Privacy
 
-1. **Register the native host** (once). From the Claude desktop app, run this in its
-   Terminal panel, not through Claude's Bash tool: the app keeps a private copy of the
-   registry for processes it starts, which Firefox can't see.
+Fox Bridge has no server and collects nothing for its author. What it reads from Firefox
+(page text and structure, screenshots, tab titles and addresses, console messages and
+network requests of tabs Claude uses, and form values other than passwords) goes only to
+the helper on your computer, and from there to the Claude Code sessions you run. Claude
+Code sends what it reads to Anthropic to answer you, under your Claude account's terms.
+Nothing is stored except your settings and, briefly, recent screenshots and recordings
+in memory. Firefox lists the data at install ("website content" and "browsing
+activity"). Pause, Stop, blocked sites and ask-before-acting in the toolbar button
+control when Claude can act.
 
-   ```powershell
-   node scripts/install.mjs
-   ```
+## Other ways to load the add-on
 
-2. **Add the MCP server to Claude Code** (the install script prints this line with full paths):
-
-   ```powershell
-   claude mcp add --scope user firefox node C:\path\to\firefox-bridge\mcp\server.mjs
-   ```
-
-   New Claude Code sessions then have `mcp__firefox__*` tools.
-
-3. **Load the extension.** Regular Firefox only runs signed add-ons permanently. Choose one:
-
-   - **A separate Firefox profile for Claude (no signing).**
-     `node scripts/dev-firefox.mjs` starts Firefox with the profile `~/.fox-bridge/dev-profile`
-     and loads the extension. Sign in to your accounts in containers there once; the
-     profile keeps them. Run the script again after every Firefox restart. While this
-     Firefox runs, its remote debugging port (6123) accepts any local connection, so
-     never point `--profile` at your everyday profile.
-   - **Your everyday profile.** Mozilla signs the extension as an unlisted add-on: it
-     isn't published, and only someone with the file can install it. You need a Mozilla
-     account with two-step authentication turned on.
-     1. `npm run build` writes `dist/claudezilla-<version>.zip` (`npm run lint` checks it
-        first; the one `eval` warning is the `javascript_tool` tool and doesn't block signing).
-     2. On addons.mozilla.org, open the Developer Hub, choose **Submit a New Add-on**, then
-        **On your own**, and upload the zip. When signing finishes, download the signed `.xpi`.
-     3. Open the `.xpi` in Firefox (`& "C:\Program Files\Mozilla Firefox\firefox.exe" <path to .xpi>`,
-        or drag it onto a Firefox window) and choose **Add**.
-
-     For an update, raise `version` in `extension/manifest.json` and run `npm run sign` with
-     `WEB_EXT_API_KEY` and `WEB_EXT_API_SECRET` set to an API key from the Developer Hub
-     (Tools, Manage API Keys). It writes the signed `.xpi` to `dist/`; install it the same way.
-
-     Alternatively, Firefox Developer Edition or Nightly accept the unsigned extension with
-     `xpinstall.signatures.required` set to false.
-
-   Mozilla requires a new extension to declare data it sends out of the browser. Claudezilla
-   sends page content and tab addresses to the helper on this computer, which hands them to
-   Claude Code, so it declares `websiteContent` and `browsingActivity`. Firefox lists both
-   when you install it, and it needs Firefox 140 or later.
+- **A separate Firefox profile for Claude, without installing from Firefox Add-ons.**
+  `node scripts/dev-firefox.mjs` starts Firefox with the profile `~/.fox-bridge/dev-profile`
+  and loads the extension from this folder. Run it again after every Firefox restart.
+  While that Firefox runs, its remote debugging port (6123) accepts any local
+  connection, so never point `--profile` at your everyday profile.
+- **Firefox Developer Edition or Nightly** accept the unsigned extension with
+  `xpinstall.signatures.required` set to false.
 
 ### From a session without the tools
 
@@ -183,7 +183,7 @@ node scripts/call.mjs computer '{"action":"screenshot","tabId":19}' --out C:/tem
 (Use Bash or PowerShell 7. Windows PowerShell 5.1 drops the double quotes inside the JSON.)
 
 Each run is a new client with no current tab, so pass `tabId` to every tool that acts on
-a tab. Images are saved to `--out` (default `<temp>\claudezilla`) and their paths printed.
+a tab. Images are saved to `--out` (default `<temp>\fox-bridge`) and their paths printed.
 
 ## Develop and test
 
@@ -201,8 +201,16 @@ drop), GIF export, `browser_batch` and `request_user_action`. The Stop button, t
 site-permission card and "Use this Firefox" need real clicks, so they aren't covered.
 
 The test Firefox and `smoke.mjs` use their own pipe (`fox-bridge-test-<user>`), so the
-checks never reach Claudezilla in your everyday Firefox, which owns the normal pipe.
-Start the test Firefox with `dev-firefox.mjs` before running them.
+checks never reach Fox Bridge in your everyday Firefox, which owns the normal pipe.
+Start the test Firefox with `dev-firefox.mjs` before running them. Temporary installs
+have JavaScript turned on, so the checks can use `javascript_tool`.
+
+### Releasing
+
+Raise `version` in `extension/manifest.json`, then `npm run lint` and `npm run build`,
+which writes `dist/fox_bridge_for_claude_code-<version>.zip`. Upload it on the Firefox
+Add-ons Developer Hub as a new version (Mozilla needs an account with two-step
+authentication). `npm run lint` reports one `eval` warning: that is `javascript_tool`.
 
 ## Limits
 
@@ -213,7 +221,7 @@ Start the test Firefox with `dev-firefox.mjs` before running them.
 - Clipboard shortcuts (ctrl+c / x / v) aren't simulated; use `type`.
 - Console capture wraps the page's `console` only in tabs a Claude session uses (it
   changes the source location DevTools shows for those messages).
-- Sessions use the first Firefox that runs Claudezilla unless they pick another
+- Sessions use the first Firefox that runs Fox Bridge unless they pick another
   (`select_browser`, `switch_browser`).
 - Firefox blocks extensions on `about:` pages, addons.mozilla.org and some built-in pages.
   It also shows some http(s) responses in its own viewers (JSON, PDF, bare images and
@@ -225,3 +233,7 @@ Start the test Firefox with `dev-firefox.mjs` before running them.
   it. Clicks by ref work either way.
 - If the Multi-Account Containers add-on has "always open this site in container X",
   it may reopen a tab Claude created in another container.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -20,7 +20,7 @@ fs.mkdirSync(outDir, { recursive: true });
 // ---- fixture servers (two ports = two origins) --------------------------------
 
 function page(crossPort) {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Claudezilla fixture</title>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Fox Bridge fixture</title>
 <style>body{font:16px sans-serif;margin:20px} #tall{height:2200px;background:linear-gradient(#fff,#ddd)} iframe{width:320px;height:90px;border:2px solid #888;display:block;margin:8px 0}</style></head>
 <body>
 <h1>Fixture</h1>
@@ -89,7 +89,7 @@ const BASE = `http://127.0.0.1:${main.address().port}`;
 // Only ever talk to the test Firefox from scripts/dev-firefox.mjs, never the everyday one.
 const server = spawn(process.execPath, [path.join(root, 'mcp', 'server.mjs')], {
   stdio: ['pipe', 'pipe', 'inherit'],
-  env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath(), CLAUDEZILLA_SESSION_NAME: 'smoke' },
+  env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath(), FOX_BRIDGE_SESSION_NAME: 'smoke' },
 });
 let buf = '';
 let nextId = 1;
@@ -137,7 +137,7 @@ const js = async (code, tabId) => (await call('javascript_tool', { text: code, .
 async function secondSession(name, args) {
   const p = spawn(process.execPath, [path.join(root, 'mcp', 'server.mjs')], {
     stdio: ['pipe', 'pipe', 'inherit'],
-    env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath(), CLAUDEZILLA_SESSION_NAME: 'smoke 2' },
+    env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath(), FOX_BRIDGE_SESSION_NAME: 'smoke 2' },
   });
   let out = '';
   const replies = new Map();
@@ -332,7 +332,7 @@ if (newTab) await call('tabs_close', { tabId: newTab });
 r = await call('navigate', { url: `${BASE}/page2.html`, tabId: tabA });
 check('navigate', /Page two/.test(r.text) && /Fox Test A/.test(r.text), r.text);
 r = await call('navigate', { url: 'back' });
-check('navigate back', /Claudezilla fixture/.test(r.text), r.text);
+check('navigate back', /Fox Bridge fixture/.test(r.text), r.text);
 r = await call('navigate', { url: `${BASE}/csp.html` });
 r = await call('javascript_tool', { text: 'document.getElementById("p").textContent' });
 check('javascript_tool falls back under a strict CSP', /csp body/.test(r.text) && /isolated world/.test(r.text), r.text);

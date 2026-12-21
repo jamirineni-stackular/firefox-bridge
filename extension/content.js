@@ -1,5 +1,5 @@
 'use strict';
-// Claudezilla content script: runs in every frame. Builds the page tree, resolves
+// Fox Bridge content script: runs in every frame. Builds the page tree, resolves
 // refs, and simulates pointer and keyboard input inside the page. Firefox gives
 // extensions no debugger API, so these events are untrusted (isTrusted = false).
 
@@ -505,7 +505,7 @@
     stop.textContent = 'Stop Claude';
     stop.addEventListener('click', (e) => {
       if (!e.isTrusted) return;
-      txt.textContent = 'Stopped. Resume from the Claudezilla toolbar button.';
+      txt.textContent = 'Stopped. Resume from the Fox Bridge toolbar button.';
       browser.runtime.sendMessage({ type: 'presence:stop' }).catch(() => {});
     });
     const cursor = el('div', 'cursor', root);
@@ -1563,7 +1563,7 @@
         );
       }
     } catch (e) {
-      record('warn', [`[Claudezilla] could not hook console: ${e}`]);
+      record('warn', [`[Fox Bridge] could not hook console: ${e}`]);
     }
   }
 

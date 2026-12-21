@@ -1,4 +1,4 @@
-// Tool definitions for the Claudezilla MCP server. Names follow Claude in Chrome's
+// Tool definitions for the Fox Bridge MCP server. Names follow Claude in Chrome's
 // where the behaviour matches, plus container tools.
 
 const tabId = {
@@ -170,7 +170,7 @@ export const TOOLS = [
   {
     name: 'javascript_tool',
     description:
-      "Run JavaScript in the tab's page with REPL semantics: top-level await works and the value of the last expression comes back as JSON (e.g. `await fetch('/api').then(r => r.json())`). If the page's Content-Security-Policy forbids eval, the code runs in the extension's isolated world instead (DOM yes, page variables no; fetch and XMLHttpRequest still resolve relative URLs against the page). For inspection and debugging.",
+      "Off unless the user turned it on (Fox Bridge toolbar button, Settings). Run JavaScript in the tab's page with REPL semantics: top-level await works and the value of the last expression comes back as JSON (e.g. `await fetch('/api').then(r => r.json())`). If the page's Content-Security-Policy forbids eval, the code runs in the extension's isolated world instead (DOM yes, page variables no; fetch and XMLHttpRequest still resolve relative URLs against the page). For inspection and debugging.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -296,7 +296,7 @@ export const TOOLS = [
   {
     name: 'browser_batch',
     description:
-      'Run several Claudezilla tool calls in one round trip, in order, stopping at the first error. Each item is {name, input} with the same input as calling that tool alone; browser_batch cannot be nested. Coordinates in the batch refer to the screenshot taken before the call. Use it when you can predict two or more steps, e.g. click a field, type, press Enter, screenshot.',
+      'Run several Fox Bridge tool calls in one round trip, in order, stopping at the first error. Each item is {name, input} with the same input as calling that tool alone; browser_batch cannot be nested. Coordinates in the batch refer to the screenshot taken before the call. Use it when you can predict two or more steps, e.g. click a field, type, press Enter, screenshot.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -315,7 +315,7 @@ export const TOOLS = [
   {
     name: 'list_connected_browsers',
     description:
-      'List the Firefox instances (profiles) running Claudezilla on this computer: deviceId, name (set in the toolbar popup), and which one this session uses [inUse]. Use it before select_browser when the user has more than one.',
+      'List the Firefox instances (profiles) running Fox Bridge on this computer: deviceId, name (set in the toolbar popup), and which one this session uses [inUse]. Use it before select_browser when the user has more than one.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -326,7 +326,7 @@ export const TOOLS = [
   {
     name: 'switch_browser',
     description:
-      'Ask the user to pick the Firefox to use: every running Firefox with Claudezilla shows a request on its toolbar button; the one where the user clicks "Use this Firefox" (within 2 minutes) becomes this session\'s browser.',
+      'Ask the user to pick the Firefox to use: every running Firefox with Fox Bridge shows a request on its toolbar button; the one where the user clicks "Use this Firefox" (within 2 minutes) becomes this session\'s browser.',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -346,7 +346,7 @@ export function timeoutFor(name, args) {
 }
 
 export const INSTRUCTIONS = [
-  "Claudezilla controls the user's own Firefox, including Multi-Account Containers.",
+  "Fox Bridge controls the user's own Firefox, including Multi-Account Containers.",
   'Start with tabs_context; call containers_list when the user names an account or container.',
   "Work in tabs you open (tabs_create, or navigate with newTab): they go into this session's named tab group, and the user sees Claude's cursor, a glow around the tab and a Stop button while you work. Close your tabs when you are done.",
   'To work signed in as a particular account, open the tab in that container: tabs_create {container: "<name>"}.',

@@ -8,7 +8,7 @@ import path from 'node:path';
 
 export const HOST_NAME = 'fox_bridge';
 export const EXTENSION_ID = '{b62aff94-27ff-48e1-a0ef-935b3936d853}';
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 
 // Firefox refuses host-to-extension messages over 1 MB, so bigger ones go in pieces.
 const MAX_TO_EXTENSION = 900 * 1024;
@@ -39,7 +39,7 @@ export function altPipePath(pid) {
 
 /** Where each running native host records itself, so MCP servers can list browsers. */
 export function registryDir() {
-  return path.join(os.homedir(), '.claudezilla', 'browsers');
+  return path.join(os.homedir(), '.fox-bridge', 'browsers');
 }
 
 export function pidAlive(pid) {
@@ -51,7 +51,7 @@ export function pidAlive(pid) {
   }
 }
 
-/** Running Firefox instances with Claudezilla, newest first. */
+/** Running Firefox instances with Fox Bridge, newest first. */
 export function listBrowsers() {
   let names = [];
   try {
@@ -71,7 +71,7 @@ export function listBrowsers() {
 
 /**
  * The address a test Firefox started by scripts/dev-firefox.mjs uses instead, so the
- * smoke test can never reach the everyday Firefox's Claudezilla (which owns pipePath()).
+ * smoke test can never reach the everyday Firefox's Fox Bridge (which owns pipePath()).
  */
 export function testPipePath() {
   const user = userName().replace(/[^A-Za-z0-9_.-]/g, '_');

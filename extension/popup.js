@@ -43,6 +43,7 @@ function render(s) {
     (s.sites.mode === 'ask' ? $('modeAsk') : $('modeAct')).checked = true;
     $('blocked').value = (s.sites.blocked || []).join('\n');
     $('allowed').value = (s.sites.allowed || []).join('\n');
+    $('allowJs').checked = !!s.allowJs;
   }
 }
 
@@ -60,6 +61,7 @@ $('save').addEventListener('click', async () => {
     mode: $('modeAsk').checked ? 'ask' : 'act',
     blocked: $('blocked').value,
     allowed: $('allowed').value,
+    allowJs: $('allowJs').checked,
   });
   render(await browser.runtime.sendMessage({ type: 'popup:name', name: $('name').value }));
   $('saved').classList.remove('hidden');

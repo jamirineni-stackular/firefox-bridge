@@ -1,0 +1,5 @@
+host/generated/
+node_modules/
+*.xpi
+web-ext-artifacts/
+dist/

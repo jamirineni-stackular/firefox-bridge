@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { testPipePath } from '../shared/framing.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outIdx = process.argv.indexOf('--out');
@@ -40,6 +41,7 @@ function page(crossPort) {
 <iframe id="cross" src="http://127.0.0.1:${crossPort}/cross.html" title="cross-origin frame"></iframe>
 <div id="tall">tall</div>
 <a href="/page2.html" id="bottom-link">Go to page 2</a>
+<button id="off" disabled>Disabled button</button> <button id="lookoff" class="bolt-button disabled">Looks disabled</button>
 <script>fetch('/api/ping').then(r => r.text()).then(t => console.log('ping', t)); console.error('fixture error line');</script>
 </body></html>`;
 }
@@ -67,6 +69,13 @@ const main = await listen((req, res) => {
     res.end(body);
   };
   if (req.url === '/api/ping') return send('pong', { 'content-type': 'text/plain' });
+  if (req.url === '/api/echo') {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => send(`echo:${body}`, { 'content-type': 'text/plain' }));
+    return;
+  }
+  if (req.url === '/data.json') return send(JSON.stringify({ hello: 'json' }), { 'content-type': 'application/json' });
   if (req.url === '/frame.html') return send(FRAME);
   if (req.url === '/page2.html') return send(PAGE2);
   if (req.url === '/csp.html') return send(CSP, { 'content-security-policy': "script-src 'self'" });
@@ -76,7 +85,11 @@ const BASE = `http://127.0.0.1:${main.address().port}`;
 
 // ---- MCP client ------------------------------------------------------------------
 
-const server = spawn(process.execPath, [path.join(root, 'mcp', 'server.mjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
+// Only ever talk to the test Firefox from scripts/dev-firefox.mjs, never the everyday one.
+const server = spawn(process.execPath, [path.join(root, 'mcp', 'server.mjs')], {
+  stdio: ['pipe', 'pipe', 'inherit'],
+  env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath() },
+});
 let buf = '';
 let nextId = 1;
 const waiting = new Map();
@@ -188,7 +201,10 @@ check('screenshot', r.images.length === 1 && dims, r.text);
 const shotW = dims ? Number(dims[1]) : 1;
 const innerW = Number(await js('innerWidth'));
 const scale = shotW / innerW;
-const rect = JSON.parse(await js("JSON.stringify(document.getElementById('counter').getBoundingClientRect())"));
+// Background tab: the screenshot painted it, so bring the button into the real viewport.
+const rect = JSON.parse(
+  await js("const b = document.getElementById('counter'); b.scrollIntoView({ block: 'center' }); JSON.stringify(b.getBoundingClientRect())"),
+);
 r = await call('computer', { action: 'left_click', coordinate: [(rect.x + rect.width / 2) * scale, (rect.y + rect.height / 2) * scale] });
 check('left_click by coordinate', (await js("document.getElementById('counter').textContent")) === 'Clicked 2', r.text);
 
@@ -261,6 +277,13 @@ r = await call('read_console_messages', { onlyErrors: true });
 check('read_console_messages onlyErrors', /fixture error line/.test(r.text) && !/form submitted/.test(r.text), r.text);
 r = await call('read_network_requests', { urlPattern: '/api/ping' });
 check('read_network_requests', /GET 200 xmlhttprequest .*\/api\/ping/.test(r.text), r.text);
+r = await call('javascript_tool', { text: "const x = await fetch('/api/echo', { method: 'POST', body: 'hello body' }); return await x.text();" });
+check('fetch POST from the page', /echo:hello body/.test(r.text), r.text);
+r = await call('read_network_requests', { urlPattern: '/api/echo' });
+const echoId = (/\[id (\S+)\] POST 200/.exec(r.text) || [])[1];
+check('read_network_requests marks kept bodies', !!echoId && /\[body, request body\]/.test(r.text), r.text);
+r = await call('read_network_requests', { requestId: echoId });
+check('read_network_requests returns request and response bodies', /Request body:\nhello body/.test(r.text) && /Response body:\necho:hello body/.test(r.text), r.text);
 
 r = await call('javascript_tool', { text: 'await new Promise((res) => setTimeout(res, 50)); return 6 * 7;' });
 check('javascript_tool with top-level await', r.text.trim() === '42', r.text);
@@ -282,11 +305,30 @@ check('navigate back', /Claudezilla fixture/.test(r.text), r.text);
 r = await call('navigate', { url: `${BASE}/csp.html` });
 r = await call('javascript_tool', { text: 'document.getElementById("p").textContent' });
 check('javascript_tool falls back under a strict CSP', /csp body/.test(r.text) && /isolated world/.test(r.text), r.text);
+r = await call('javascript_tool', { text: "const x = await fetch('/api/ping'); return await x.text();" });
+check('relative fetch works in the isolated world', /pong/.test(r.text) && !r.isError, r.text);
+r = await call('javascript_tool', { text: "throw new Error('boom')" });
+check('isolated-world errors carry the isolated-world note', r.isError && /boom/.test(r.text) && /isolated world/.test(r.text), r.text);
 
 r = await call('resize_window', { width: 1100, height: 820 });
 check('resize_window', /1100x820/.test(r.text), r.text);
 r = await call('computer', { action: 'screenshot' });
 check('screenshot after resize', r.images.length === 1, r.text);
+
+r = await call('navigate', { url: `${BASE}/` });
+r = await call('find', { query: 'Disabled button' });
+r = await call('computer', { action: 'left_click', ref: refIn(r.text, /Disabled button/) });
+check('clicking a disabled button says so', /is disabled/.test(r.text), r.text);
+r = await call('find', { query: 'Looks disabled' });
+r = await call('computer', { action: 'left_click', ref: refIn(r.text, /Looks disabled/) });
+check('a "disabled" class alone gets no warning', /Clicked/.test(r.text) && !/is disabled/.test(r.text), r.text);
+
+r = await call('navigate', { url: `${BASE}/data.json` });
+check("navigate to JSON notes Firefox's viewer", /built-in viewers/.test(r.text), r.text);
+r = await call('javascript_tool', { text: 'document.body.innerText' });
+check('javascript_tool on the JSON viewer explains why', r.isError && /JSON viewer/.test(r.text), r.text);
+r = await call('computer', { action: 'screenshot' });
+check("screenshot of Firefox's JSON viewer", r.images.length === 1, r.text);
 
 r = await call('tabs_close', { tabId: tabA });
 check('tabs_close A', !r.isError, r.text);

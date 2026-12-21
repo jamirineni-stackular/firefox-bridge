@@ -596,7 +596,9 @@
     let py = y;
     if (ref) {
       el = resolveRef(ref);
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      // An unpainted background tab has a 0x0 viewport; centring there only scrolls the
+      // element out of view for the next screenshot, and the events reach it anyway.
+      if (innerHeight > 0) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       const r = el.getBoundingClientRect();
       px = r.left + r.width / 2;
       py = r.top + r.height / 2;
@@ -638,7 +640,10 @@
     if (blocker) window.removeEventListener('click', blocker);
     if (count === 3) selectAllIn(el);
     const verb = count === 1 ? 'Clicked' : count === 2 ? 'Double-clicked' : 'Triple-clicked';
-    const out = { text: `${verb} ${describeEl(el)} ${at}.` };
+    // Class names such as "disabled" in the description don't mean the element is: say so
+    // only when it really is, so the absence of this note means the click went through.
+    const off = el.matches(':disabled') || el.closest('[aria-disabled="true"]');
+    const out = { text: `${verb} ${describeEl(el)} ${at}.${off ? ' The element is disabled, so the click probably did nothing.' : ''}` };
     if (blocker && blocker.open) out.openTab = link.href;
     return out;
   }

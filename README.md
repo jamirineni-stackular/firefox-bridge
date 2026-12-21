@@ -113,13 +113,17 @@ a tab. Images are saved to `--out` (default `<temp>\claudezilla`) and their path
 ```powershell
 node scripts/dev-firefox.mjs --profile <throwaway dir>   # start a test Firefox with the extension
 node scripts/dev-firefox.mjs --reload                    # reload it after editing extension/
-node scripts/smoke.mjs                                   # 48 end-to-end checks against that Firefox
+node scripts/smoke.mjs                                   # 58 end-to-end checks against that Firefox
 ```
 
 `smoke.mjs` serves local fixture pages, creates two containers (`Fox Test A`, `Fox Test B`)
 and checks cookie isolation between them, refs, clicks (also in same- and cross-origin
 iframes), typing, keys, forms, upload, scrolling, zoom, console, network, JavaScript,
 new-tab links and navigation.
+
+The test Firefox and `smoke.mjs` use their own pipe (`fox-bridge-test-<user>`), so the
+checks never reach Claudezilla in your everyday Firefox, which owns the normal pipe.
+Start the test Firefox with `dev-firefox.mjs` before running them.
 
 ## Limits
 
@@ -133,5 +137,12 @@ new-tab links and navigation.
 - One Firefox instance serves the pipe at a time; a second waits and takes over when
   the first closes.
 - Firefox blocks extensions on `about:` pages, addons.mozilla.org and some built-in pages.
+  It also shows some http(s) responses in its own viewers (JSON, PDF, bare images and
+  media) that extensions can't read; `tabs_create` and `navigate` add a note when that
+  happens. Fetch a JSON API with `javascript_tool` from an ordinary page instead.
+- `read_network_requests` keeps response bodies only for fetch and XMLHttpRequest calls
+  in tabs a session has used (the first 256 KB of each, the last 200 responses).
+- A background tab Firefox hasn't painted yet reports a 0x0 viewport; a screenshot paints
+  it. Clicks by ref work either way.
 - If the Multi-Account Containers add-on has "always open this site in container X",
   it may reopen a tab Claude created in another container.

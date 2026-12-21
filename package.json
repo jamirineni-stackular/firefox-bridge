@@ -1,6 +1,6 @@
 {
   "name": "fox-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Firefox extension + MCP server that lets Claude Code drive Firefox, including Multi-Account Containers",
   "type": "module",

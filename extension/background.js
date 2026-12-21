@@ -14,6 +14,10 @@ const agentTabs = new Set(); // tabs any session has used (console capture runs 
 const shots = new Map(); // tab id -> { scale }
 const network = new Map(); // tab id -> request records
 const requests = new Map(); // webRequest id -> record
+const bodies = new Map(); // webRequest id -> kept response body
+const BODY_CAP = 256 * 1024; // bytes kept per response
+const MAX_BODIES = 200;
+const REQ_BODY_CAP = 16 * 1024;
 const chunks = new Map();
 let retryMs = 2000;
 
@@ -229,6 +233,39 @@ async function settle(tabId) {
   if (t && t.status === 'loading') await waitForLoad(tabId, 15000);
 }
 
+function keepBody(id, entry) {
+  bodies.set(id, entry);
+  while (bodies.size > MAX_BODIES) bodies.delete(bodies.keys().next().value);
+}
+
+function decodeBody(parts, size) {
+  const all = new Uint8Array(size);
+  let o = 0;
+  for (const p of parts) {
+    all.set(new Uint8Array(p), o);
+    o += p.byteLength;
+  }
+  if (all.includes(0)) return { binary: true, size };
+  return { text: new TextDecoder('utf-8').decode(all), size };
+}
+
+function requestBodyText(rb) {
+  if (rb.error) return `[${rb.error}]`;
+  if (rb.formData) return JSON.stringify(rb.formData).slice(0, REQ_BODY_CAP);
+  if (!rb.raw) return undefined;
+  const out = [];
+  let size = 0;
+  for (const part of rb.raw) {
+    if (part.file) out.push(`[file ${part.file}]`);
+    else if (part.bytes && size < REQ_BODY_CAP) {
+      const bytes = new Uint8Array(part.bytes).slice(0, REQ_BODY_CAP - size);
+      size += bytes.length;
+      out.push(bytes.includes(0) ? `[${part.bytes.byteLength} binary bytes]` : new TextDecoder('utf-8').decode(bytes));
+    }
+  }
+  return out.join('');
+}
+
 const frameOfRef = (ref) => {
   const m = /^f(\d+)_/.exec(ref || '');
   return m ? Number(m[1]) : 0;
@@ -245,11 +282,34 @@ async function frameCall(tabId, frameId, msg) {
     try {
       await browser.tabs.executeScript(tabId, { file: '/content.js', allFrames: true, matchAboutBlank: true });
     } catch (err) {
-      throw new Error(
-        `Can't reach this page (${err.message}). Firefox keeps extensions off about: pages, addons.mozilla.org and some other built-in pages.`,
-      );
+      throw new Error(`Can't reach this page (${err.message}). ${await unreachableHint(tabId)}`);
     }
     return browser.tabs.sendMessage(tabId, payload, { frameId });
+  }
+}
+
+// Firefox shows some http(s) responses in its own privileged viewers (JSON, PDF, plain
+// images and media) where no extension can run, though the tab keeps the site's URL.
+async function unreachableHint(tabId) {
+  const tab = await browser.tabs.get(tabId).catch(() => null);
+  if (tab && /^https?:/i.test(tab.url || '')) {
+    return (
+      `The tab is at ${tab.url}, so Firefox is most likely showing it in one of its built-in viewers ` +
+      '(the JSON viewer for a JSON response, the PDF viewer, or a bare image or media document), which extensions ' +
+      "can't read or script. To read a JSON API, open an ordinary page of the same site in the same container and " +
+      "fetch it there with javascript_tool, for example: await (await fetch('/path')).json(). computer screenshot may still work."
+    );
+  }
+  return 'Firefox keeps extensions off about: pages, addons.mozilla.org and some other built-in pages.';
+}
+
+// After a load: a note for the tool's result if the page is one extensions can't reach.
+async function reachNote(tabId) {
+  try {
+    await frameCall(tabId, 0, { op: 'viewport' });
+    return '';
+  } catch (e) {
+    return `\nNote: ${e.message}`;
   }
 }
 
@@ -287,15 +347,27 @@ async function capture(tab, opts) {
   }
 }
 
+async function imageSize(dataUrl) {
+  const bmp = await createImageBitmap(await (await fetch(dataUrl)).blob());
+  const size = { width: bmp.width, height: bmp.height };
+  bmp.close();
+  return size;
+}
+
 async function screenshot(tab) {
   const vp = await frameCall(tab.id, 0, { op: 'viewport', hideOverlay: true }).catch(() => null);
-  const w = (vp && vp.width) || tab.width;
-  const h = (vp && vp.height) || tab.height;
+  let w = (vp && vp.width) || tab.width;
+  let h = (vp && vp.height) || tab.height;
+  if (!w || !h) {
+    // A background tab can report a 0x0 viewport until Firefox paints it. A scale-1
+    // capture is in CSS pixels, so its size is the viewport's.
+    ({ width: w, height: h } = await imageSize(await capture(tab, { format: 'jpeg', quality: 10, scale: 1 })));
+  }
   const scale = Math.min(1, MAX_EDGE / Math.max(w, h), Math.sqrt(MAX_PIXELS / (w * h)));
   const dataUrl = await capture(tab, { format: 'jpeg', quality: 85, scale });
-  const outW = Math.round(w * scale);
-  const outH = Math.round(h * scale);
-  shots.set(tab.id, { scale });
+  // Report the image's real size, and map clicks by it.
+  const { width: outW, height: outH } = await imageSize(dataUrl);
+  shots.set(tab.id, { scale: outW / w });
   return {
     content: [
       { type: 'image', data: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: 'image/jpeg' },
@@ -370,14 +442,24 @@ const SERIALIZER = `function (v) {
   return typeof out === 'string' ? out : JSON.stringify(out, null, 2);
 }`;
 
+// Runs code in the content script's isolated world (used when the page's CSP blocks
+// eval). A content script's fetch, XMLHttpRequest and Request have no base URL, so a
+// relative URL such as fetch('/api/x') throws "not a valid URL"; the shadows below
+// resolve it against the page first. Direct eval keeps them in scope for the code.
 function isolatedWrapper(code) {
   return `(async () => {
     const __src = ${JSON.stringify(code)};
     const __ser = ${SERIALIZER};
+    const __abs = (u) => (typeof u === 'string' || u instanceof URL ? new URL(String(u), location.href).href : u);
+    const fetch = (input, init) => globalThis.fetch(__abs(input), init);
+    const Request = class extends globalThis.Request { constructor(input, init) { super(__abs(input), init); } };
+    const XMLHttpRequest = class extends globalThis.XMLHttpRequest {
+      open(method, url, ...rest) { return super.open(method, __abs(url), ...rest); }
+    };
     try {
       let v;
-      try { v = (0, eval)(__src); }
-      catch (e) { if (!(e instanceof SyntaxError)) throw e; v = (0, eval)('(async () => {\\n' + __src + '\\n})()'); }
+      try { v = eval(__src); }
+      catch (e) { if (!(e instanceof SyntaxError)) throw e; v = eval('(async () => {\\n' + __src + '\\n})()'); }
       if (v && typeof v.then === 'function') v = await v;
       return { ok: true, value: __ser(v) };
     } catch (e) { return { ok: false, error: String(e && e.message ? e.name + ': ' + e.message : e) }; }
@@ -458,7 +540,8 @@ const COMMANDS = {
     adopt(tab, client);
     if (url) await waitForLoad(tab.id, 30000);
     const t = await browser.tabs.get(tab.id).catch(() => tab);
-    return `Opened tab ${t.id} in ${await containerLabel(t)}: ${t.url}\nTitle: ${t.title}\nIt is now this session's current tab.`;
+    const note = url ? await reachNote(t.id) : '';
+    return `Opened tab ${t.id} in ${await containerLabel(t)}: ${t.url}\nTitle: ${t.title}\nIt is now this session's current tab.${note}`;
   },
 
   async tabs_select({ tabId }, client) {
@@ -486,7 +569,7 @@ const COMMANDS = {
     else await browser.tabs.update(tab.id, { url: normalizeUrl(u) });
     await loaded;
     const t = await browser.tabs.get(tab.id);
-    return `Tab ${t.id} (${await containerLabel(t)}) is at ${t.url}\nTitle: ${t.title}`;
+    return `Tab ${t.id} (${await containerLabel(t)}) is at ${t.url}\nTitle: ${t.title}${await reachNote(t.id)}`;
   },
 
   async computer(p, client) {
@@ -619,7 +702,11 @@ const COMMANDS = {
       note = "\n(The page's Content-Security-Policy blocks eval, so this ran in the extension's isolated world: the DOM is visible, page JavaScript variables are not.)";
     }
     const [r] = await browser.tabs.executeScript(tab.id, { code: isolatedWrapper(code), frameId: 0 });
-    return evalResult(r) + note;
+    try {
+      return evalResult(r) + note;
+    } catch (e) {
+      throw new Error(e.message + note);
+    }
   },
 
   async read_console_messages({ limit = 50, onlyErrors, pattern, clear, tabId }, client) {
@@ -647,16 +734,39 @@ const COMMANDS = {
     return out;
   },
 
-  async read_network_requests({ limit = 50, urlPattern, tabId }, client) {
+  async read_network_requests({ limit = 50, urlPattern, requestId, max_chars = 50000, tabId }, client) {
     const tab = await getTab({ tabId }, client);
+    const line = (r) => {
+      const status = r.status != null ? r.status : r.error ? `ERR ${r.error}` : 'pending';
+      const marks = [r.fromCache && 'cache', bodies.has(r.id) && 'body', r.reqBody && 'request body'].filter(Boolean);
+      return `[id ${r.id}] ${r.method} ${status} ${r.type} ${r.url}${r.ms != null ? ` (${r.ms} ms)` : ''}${marks.length ? ` [${marks.join(', ')}]` : ''}`;
+    };
+    if (requestId != null) {
+      const id = String(requestId);
+      const r = [...network.values()].flat().find((x) => x.id === id);
+      if (!r) throw new Error(`No request with id ${id}. Call read_network_requests without requestId for the ids.`);
+      const out = [line(r)];
+      if (r.reqBody) out.push(`Request body:\n${r.reqBody}`);
+      const b = bodies.get(id);
+      if (!b) {
+        out.push(
+          'No response body was kept. Bodies are kept for fetch and XMLHttpRequest calls only, in tabs a session has used, ' +
+            `from the first time it used the tab, up to the last ${MAX_BODIES} responses.`,
+        );
+      } else if (b.error) out.push(`Response body: not readable (${b.error}).`);
+      else if (b.binary) out.push(`Response body: ${b.size} bytes of binary data (not shown).`);
+      else {
+        let text = b.text;
+        const cutNote = text.length > max_chars ? `\n… (cut at ${max_chars} characters)` : '';
+        if (cutNote) text = text.slice(0, max_chars);
+        out.push(`Response body${b.truncated ? ` (first ${BODY_CAP / 1024} KB only)` : ''}:\n${text}${cutNote}`);
+      }
+      return out.join('\n');
+    }
     let list = network.get(tab.id) || [];
     if (urlPattern) list = list.filter((r) => r.url.includes(urlPattern));
     list = list.slice(-limit);
-    const lines = list.map((r) => {
-      const status = r.status != null ? r.status : r.error ? `ERR ${r.error}` : 'pending';
-      return `${r.method} ${status} ${r.type} ${r.url}${r.ms != null ? ` (${r.ms} ms)` : ''}${r.fromCache ? ' [cache]' : ''}`;
-    });
-    return lines.join('\n') || 'No requests recorded for this tab since Claudezilla started.';
+    return list.map(line).join('\n') || 'No requests recorded for this tab since Claudezilla started.';
   },
 
   async resize_window({ width, height, tabId }, client) {
@@ -763,16 +873,68 @@ browser.tabs.onRemoved.addListener((id) => {
 });
 
 const ALL = { urls: ['<all_urls>'] };
-browser.webRequest.onBeforeRequest.addListener((d) => {
-  if (d.tabId < 0) return;
-  const rec = { url: d.url, method: d.method, type: d.type, start: d.timeStamp };
-  if (requests.size > 5000) requests.clear();
-  requests.set(d.requestId, rec);
-  let list = network.get(d.tabId);
-  if (!list) network.set(d.tabId, (list = []));
-  list.push(rec);
-  if (list.length > 300) list.splice(0, list.length - 300);
-}, ALL);
+browser.webRequest.onBeforeRequest.addListener(
+  (d) => {
+    if (d.tabId < 0) return;
+    const rec = { id: d.requestId, url: d.url, method: d.method, type: d.type, start: d.timeStamp };
+    if (d.requestBody && agentTabs.has(d.tabId)) rec.reqBody = requestBodyText(d.requestBody);
+    if (requests.size > 5000) requests.clear();
+    requests.set(d.requestId, rec);
+    let list = network.get(d.tabId);
+    if (!list) network.set(d.tabId, (list = []));
+    list.push(rec);
+    if (list.length > 300) list.splice(0, list.length - 300);
+  },
+  ALL,
+  ['requestBody'],
+);
+
+// Response bodies of fetch/XMLHttpRequest calls in tabs a session has used. The stream
+// filter passes every chunk straight through and keeps a copy of the first BODY_CAP bytes.
+browser.webRequest.onBeforeRequest.addListener(
+  (d) => {
+    if (d.tabId < 0 || state.paused || !agentTabs.has(d.tabId)) return;
+    let f;
+    try {
+      f = browser.webRequest.filterResponseData(d.requestId);
+    } catch (e) {
+      return;
+    }
+    const parts = [];
+    let size = 0;
+    let done = false;
+    const finish = (extra) => {
+      if (done) return;
+      done = true;
+      keepBody(d.requestId, { ...decodeBody(parts, size), ...extra });
+    };
+    f.ondata = (e) => {
+      f.write(e.data);
+      if (done) return;
+      const room = BODY_CAP - size;
+      if (e.data.byteLength <= room) {
+        parts.push(e.data);
+        size += e.data.byteLength;
+      } else {
+        if (room > 0) {
+          parts.push(e.data.slice(0, room));
+          size += room;
+        }
+        finish({ truncated: true });
+        f.disconnect();
+      }
+    };
+    f.onstop = () => {
+      finish({});
+      try {
+        f.close();
+      } catch (e) {}
+    };
+    f.onerror = () => finish({ error: f.error });
+  },
+  { urls: ['<all_urls>'], types: ['xmlhttprequest'] },
+  ['blocking'],
+);
 browser.webRequest.onCompleted.addListener((d) => {
   const r = requests.get(d.requestId);
   if (!r) return;

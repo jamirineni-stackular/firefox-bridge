@@ -151,7 +151,7 @@ export const TOOLS = [
   {
     name: 'javascript_tool',
     description:
-      "Run JavaScript in the tab's page and return the value of the last expression as JSON. Code that uses top-level await runs as the body of an async function, so use return there. If the page's Content-Security-Policy forbids eval, the code runs in the extension's isolated world instead (DOM yes, page variables no). For inspection and debugging.",
+      "Run JavaScript in the tab's page and return the value of the last expression as JSON. Code that uses top-level await runs as the body of an async function, so use return there. If the page's Content-Security-Policy forbids eval, the code runs in the extension's isolated world instead (DOM yes, page variables no; fetch and XMLHttpRequest still resolve relative URLs against the page). For inspection and debugging.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -179,12 +179,15 @@ export const TOOLS = [
   },
   {
     name: 'read_network_requests',
-    description: 'Requests the tab made (method, status, type, URL, time), newest last. No bodies.',
+    description:
+      "Requests the tab made (id, method, status, type, URL, time), newest last. Pass a requestId to get that request's request body and response body. Response bodies are kept for fetch and XMLHttpRequest calls (also from iframes) made after this session first used the tab, the first 256 KB of each, for the last 200 responses.",
     inputSchema: {
       type: 'object',
       properties: {
         limit: { type: 'integer', description: 'Default 50.' },
         urlPattern: { type: 'string', description: 'Substring the URL must contain.' },
+        requestId: { type: 'string', description: 'An id from the list: returns that request with its bodies.' },
+        max_chars: { type: 'integer', description: 'Most characters of the response body to return. Default 50000.' },
         tabId,
       },
     },

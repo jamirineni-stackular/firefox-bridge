@@ -7,7 +7,7 @@ import path from 'node:path';
 
 export const HOST_NAME = 'fox_bridge';
 export const EXTENSION_ID = '{b62aff94-27ff-48e1-a0ef-935b3936d853}';
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 
 // Firefox refuses host-to-extension messages over 1 MB, so bigger ones go in pieces.
 const MAX_TO_EXTENSION = 900 * 1024;
@@ -28,6 +28,17 @@ export function pipePath() {
   return process.platform === 'win32'
     ? `\\\\.\\pipe\\fox-bridge-${user}`
     : path.join(os.tmpdir(), `fox-bridge-${user}.sock`);
+}
+
+/**
+ * The address a test Firefox started by scripts/dev-firefox.mjs uses instead, so the
+ * smoke test can never reach the everyday Firefox's Claudezilla (which owns pipePath()).
+ */
+export function testPipePath() {
+  const user = userName().replace(/[^A-Za-z0-9_.-]/g, '_');
+  return process.platform === 'win32'
+    ? `\\\\.\\pipe\\fox-bridge-test-${user}`
+    : path.join(os.tmpdir(), `fox-bridge-test-${user}.sock`);
 }
 
 export function encodeNative(msg) {

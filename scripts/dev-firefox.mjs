@@ -16,6 +16,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { testPipePath } from '../shared/framing.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -72,6 +73,8 @@ if (!reloadOnly) {
   const child = spawn(firefox, ['-profile', profile, '-no-remote', '-new-instance', '--start-debugger-server', String(port), ...(url ? [url] : [])], {
     detached: true,
     stdio: 'ignore',
+    // The test Firefox's native host serves its own pipe, apart from the everyday Firefox's.
+    env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath() },
   });
   child.on('error', (e) => {
     console.error(`Could not start Firefox (${firefox}): ${e.message}`);

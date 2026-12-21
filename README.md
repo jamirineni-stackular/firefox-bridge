@@ -22,7 +22,10 @@ Claude Code ──stdio MCP──> mcp/server.mjs ──local pipe──> host/n
   A second Firefox (another profile) listens on a pipe of its own. Each host records
   itself in `~/.claudezilla/browsers`, which is how sessions list and pick browsers.
 - Each Claude Code session runs its own MCP server, which connects to that pipe. It
-  names the session after its project folder (or `CLAUDEZILLA_SESSION_NAME`).
+  names the session's tab group after the Claude Code session's title, which it reads
+  from the session's own record (`~/.claude/projects/*/<session id>.jsonl`, the
+  "custom-title" entries only), and follows it when the title changes. Before a title
+  exists it uses the project folder; `CLAUDEZILLA_SESSION_NAME` overrides both.
 - The extension runs each command: tabs, containers, screenshots and GIFs in the
   background page; reading the page, simulating input and the in-page indicator in a
   content script in every frame.
@@ -62,8 +65,9 @@ tool falls back to your own active tab. Screenshot pixels are the click coordina
   or what the action does) while a session works, with a **Stop Claude** button.
   Stop pauses Claudezilla: every session gets "the user pressed Stop" until you resume
   it from the toolbar button. Only real clicks count; a page can't press it.
-- **Named tab groups**: each session's tabs go into its own coloured group,
-  "Claude · <project folder>" (renamed with `session_name`).
+- **Named tab groups**: each session's tabs go into its own coloured group named after
+  the Claude Code session that opened them, e.g. "Claude · Firefox extension for Claude".
+  Claude can rename it with `session_name`.
 - **Requests to you** (`request_user_action`, and site permission prompts) appear as a
   card at the top of the tab with buttons, survive page loads, bring the tab to the
   front and raise a desktop notification.

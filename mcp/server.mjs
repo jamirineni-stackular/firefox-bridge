@@ -4,6 +4,7 @@
 import net from 'node:net';
 import os from 'node:os';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import { VERSION, pipePath, listBrowsers, readLines, encodeLine } from '../shared/framing.mjs';
 import { TOOLS, INSTRUCTIONS, timeoutFor, LOCAL_TOOLS } from './tools.mjs';
@@ -11,8 +12,75 @@ import { TOOLS, INSTRUCTIONS, timeoutFor, LOCAL_TOOLS } from './tools.mjs';
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_UPLOAD = 20 * 1024 * 1024;
 const OUT_DIR = path.join(os.tmpdir(), 'claudezilla');
-// Names this session's tab group in Firefox ("Claude · <label>"); session_name renames it.
-const SESSION_LABEL = process.env.CLAUDEZILLA_SESSION_NAME || path.basename(process.cwd()) || '';
+// ---- the session's name ---------------------------------------------------------
+// Names this session's tab group in Firefox ("Claude · <label>"). In order:
+// CLAUDEZILLA_SESSION_NAME, the Claude Code session's own title, the project folder.
+// Claude Code passes its session id; the session's record (<config>/projects/*/<id>.jsonl)
+// carries "custom-title" entries, and only those are read. The title usually appears
+// after the session starts, so it is re-read (at most every 15 s) and the group renamed.
+// A name set with the session_name tool wins from then on.
+const FOLDER_LABEL = path.basename(process.cwd()) || '';
+const TITLE_RE = /"customTitle":"((?:[^"\\]|\\.)*)"/g;
+let namedByTool = false;
+let sentLabel = '';
+let titleCheckedAt = 0;
+let transcriptFile = null;
+
+function findTranscript() {
+  if (transcriptFile) return transcriptFile;
+  const id = process.env.CLAUDE_CODE_SESSION_ID;
+  if (!id || !/^[\w-]+$/.test(id)) return null;
+  const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
+  try {
+    for (const p of fsSync.readdirSync(dir)) {
+      const f = path.join(dir, p, `${id}.jsonl`);
+      if (fsSync.existsSync(f)) return (transcriptFile = f);
+    }
+  } catch {}
+  return null;
+}
+
+function sessionTitle() {
+  const f = findTranscript();
+  if (!f) return '';
+  try {
+    const size = fsSync.statSync(f).size;
+    const fd = fsSync.openSync(f, 'r');
+    try {
+      for (const span of [256 * 1024, size]) {
+        const len = Math.min(size, span);
+        const buf = Buffer.alloc(len);
+        fsSync.readSync(fd, buf, 0, len, size - len);
+        const text = buf.toString('utf8');
+        let last = null;
+        let m;
+        TITLE_RE.lastIndex = 0;
+        while ((m = TITLE_RE.exec(text))) last = m[1];
+        if (last != null) return String(JSON.parse(`"${last}"`)).trim();
+        if (len === size) break;
+      }
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  } catch {}
+  return '';
+}
+
+function sessionLabel() {
+  if (process.env.CLAUDEZILLA_SESSION_NAME) return process.env.CLAUDEZILLA_SESSION_NAME;
+  return sessionTitle() || FOLDER_LABEL;
+}
+
+// Rename the group when the session's title has appeared or changed.
+async function refreshLabel() {
+  if (namedByTool || process.env.CLAUDEZILLA_SESSION_NAME || !sock || sock.destroyed) return;
+  if (Date.now() - titleCheckedAt < 15000) return;
+  titleCheckedAt = Date.now();
+  const label = sessionLabel();
+  if (!label || label === sentLabel) return;
+  sentLabel = label;
+  await sendOn(sock, 'session_name', { name: label }, 5000).catch(() => {});
+}
 
 // ---- connection to the native host -------------------------------------------
 
@@ -99,7 +167,9 @@ function connectBridge() {
       });
       sock = s;
       sockPipe = pipe;
-      await sendOn(s, 'session_hello', { label: SESSION_LABEL }, 5000).catch(() => {});
+      if (!namedByTool) sentLabel = sessionLabel();
+      titleCheckedAt = Date.now();
+      await sendOn(s, namedByTool ? 'session_name' : 'session_hello', namedByTool ? { name: sentLabel } : { label: sentLabel }, 5000).catch(() => {});
       return s;
     }
     throw notRunning(lastErr || new Error('no browser'));
@@ -163,7 +233,7 @@ async function switchBrowser() {
       }).then((sock2) => {
         s = sock2;
         opened.push(s);
-        s.write(encodeLine({ id, method: 'pair_request', params: { label: SESSION_LABEL } }));
+        s.write(encodeLine({ id, method: 'pair_request', params: { label: sentLabel || sessionLabel() } }));
         s.on('close', () => reject(new Error('closed')));
       }, reject);
     });
@@ -262,6 +332,13 @@ async function callTool(name, args) {
   try {
     if (LOCAL_TOOLS.has(name)) return await callLocal(name, args);
     const params = name === 'file_upload' ? await withFiles(args) : args;
+    await connectBridge();
+    if (name === 'session_name') {
+      namedByTool = true;
+      sentLabel = String(args.name || '').trim();
+    } else {
+      await refreshLabel();
+    }
     const result = await bridge(name, params, timeoutFor(name, args));
     const content = result.content || [{ type: 'text', text: String(result.text ?? '') }];
     if (result.file) {

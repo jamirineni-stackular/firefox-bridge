@@ -290,7 +290,7 @@ export const TOOLS = [
   {
     name: 'session_name',
     description:
-      'Rename this session\'s tab group in Firefox ("Claude · <name>") and the label on its in-page indicator, e.g. to the task. Defaults to the project folder\'s name.',
+      'Rename this session\'s tab group in Firefox ("Claude · <name>") and the label on its in-page indicator. By default the group is named after this Claude Code session\'s title (else the project folder) and follows it when the title changes; after session_name, your name stays.',
     inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
   },
   {

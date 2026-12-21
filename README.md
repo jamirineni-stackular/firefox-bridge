@@ -92,6 +92,22 @@ The toolbar button shows the state (green: connected; the number is how many Cla
 Code sessions are connected) and has a **Pause** switch that refuses every request.
 An orange border flashes on a page while Claude acts on it.
 
+### From a session without the tools
+
+A Claude Code session that started before `claude mcp add` has no `mcp__firefox__*` tools.
+It can call the same tools from the command line instead:
+
+```bash
+node scripts/call.mjs --list
+node scripts/call.mjs tabs_create '{"url":"https://example.com","container":"Work","active":false}'
+node scripts/call.mjs computer '{"action":"screenshot","tabId":19}' --out C:/temp/shots
+```
+
+(Use Bash or PowerShell 7. Windows PowerShell 5.1 drops the double quotes inside the JSON.)
+
+Each run is a new client with no current tab, so pass `tabId` to every tool that acts on
+a tab. Images are saved to `--out` (default `<temp>\claudezilla`) and their paths printed.
+
 ## Develop and test
 
 ```powershell

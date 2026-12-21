@@ -196,6 +196,16 @@
     }
   }
 
+  // Firefox marks fields its password manager (or form autofill) filled.
+  function isAutofilled(el) {
+    for (const sel of [':autofill', ':-moz-autofill']) {
+      try {
+        if (el.matches(sel)) return true;
+      } catch {}
+    }
+    return false;
+  }
+
   function extras(el, role, name) {
     const out = [];
     const tag = el.localName;
@@ -205,6 +215,7 @@
       if (!['text', 'checkbox', 'radio', 'button', 'submit'].includes(t)) out.push(`type=${t}`);
       if (t === 'checkbox' || t === 'radio') out.push(el.checked ? 'checked' : 'unchecked');
       else if (t === 'password') out.push(el.value ? 'value=(hidden)' : 'value=""');
+      if (isAutofilled(el)) out.push('autofilled');
       else if (!['button', 'submit', 'reset', 'image', 'file'].includes(t)) out.push(`value=${JSON.stringify(cut(el.value || '', 80))}`);
       const ph = el.getAttribute('placeholder');
       if (ph && clean(ph) !== name) out.push(`placeholder=${JSON.stringify(cut(clean(ph), 60))}`);
@@ -330,33 +341,74 @@
     return { text: lines.join('\n') };
   }
 
+  // Natural-language-ish matching: "search bar", "login button", "email field".
+  // Words that name a kind of control pick roles; the rest must appear in the element's
+  // role, name, text, id, title, placeholder or value. Best matches first.
+  const ROLE_WORDS = {
+    button: ['button'], btn: ['button'], link: ['link'], links: ['link'], checkbox: ['checkbox'], radio: ['radio'],
+    field: ['textbox', 'searchbox', 'combobox'], input: ['textbox', 'searchbox', 'combobox'], box: ['textbox', 'searchbox', 'combobox', 'checkbox'],
+    bar: ['textbox', 'searchbox', 'combobox', 'navigation', 'toolbar', 'tablist'], textbox: ['textbox'], textarea: ['textbox'],
+    dropdown: ['combobox', 'listbox'], select: ['combobox', 'listbox'], combobox: ['combobox'], menu: ['menu', 'menubar', 'menuitem'],
+    tab: ['tab'], tabs: ['tab', 'tablist'], image: ['img'], icon: ['img', 'button'], logo: ['img', 'link'], heading: ['heading'],
+    title: ['heading'], dialog: ['dialog'], slider: ['slider'], switch: ['switch', 'checkbox'], toggle: ['switch', 'checkbox', 'button'],
+  };
+  const STOP_WORDS = new Set(['the', 'a', 'an', 'to', 'of', 'for', 'on', 'in', 'with', 'and', 'or', 'that', 'this', 'which', 'containing', 'named', 'called', 'labeled', 'labelled']);
+  const norm = (s) =>
+    ` ${String(s).toLowerCase()} `
+      .replace(/\b(log|sign)[\s-]?in\b|\blogin\b|\bsignin\b/g, ' signin ')
+      .replace(/\b(log|sign)[\s-]?out\b|\blogout\b|\bsignout\b/g, ' signout ')
+      .replace(/\b(sign[\s-]?up|register)\b/g, ' signup ')
+      .replace(/\be-?mail\b/g, ' email ')
+      .replace(/\s+/g, ' ');
+
   function find({ query, limit = 20 }) {
     pruneRefs();
-    const q = String(query).toLowerCase();
     const root = document.body || document.documentElement;
     if (!root) return { matches: [] };
+    const q = norm(query).trim();
+    const words = q.split(/[^\p{L}\p{N}_@.-]+/u).filter(Boolean);
+    const roles = new Set();
+    const terms = [];
+    for (const w of words) {
+      if (ROLE_WORDS[w]) ROLE_WORDS[w].forEach((r) => roles.add(r));
+      else if (!STOP_WORDS.has(w)) terms.push(w);
+    }
     const entries = collect(root, { filter: 'all', depth: 200, wantText: true });
     const vh = innerHeight;
     const vw = innerWidth;
-    const matches = [];
+    const scored = [];
     const seen = new Set();
+    let order = 0;
     for (const e of entries) {
-      if (matches.length >= limit) break;
-      if (e.kind === 'text') {
-        if (!e.text.toLowerCase().includes(q) || !e.el || seen.has(e.el)) continue;
-        seen.add(e.el);
-        const host = e.el;
-        matches.push(`- text ${JSON.stringify(e.text)} in <${host.localName}${host.id ? '#' + host.id : ''}> [${refFor(host)}]`);
-        continue;
+      order++;
+      const target = e.el;
+      if (!target || seen.has(target)) continue;
+      const line = e.kind === 'text' ? null : entryLine(e, vh, vw);
+      const hay =
+        e.kind === 'text'
+          ? norm(e.text)
+          : norm(`${line} ${target.id || ''} ${target.getAttribute('title') || ''} ${target.getAttribute('aria-label') || ''} ${target.getAttribute('name') || ''}`);
+      let score = 0;
+      if (hay.includes(q)) score += 6;
+      let hits = 0;
+      for (const t of terms) if (hay.includes(t)) hits++;
+      if (terms.length && !hits && !hay.includes(q)) continue;
+      score += hits * 2 + (terms.length && hits === terms.length ? 3 : 0);
+      if (roles.size) {
+        if (e.kind !== 'text' && roles.has(e.role)) score += 4;
+        else if (!terms.length) continue;
       }
-      const line = entryLine(e, vh, vw);
-      const hay = `${line} ${e.el.id || ''} ${e.el.getAttribute('title') || ''}`.toLowerCase();
-      if (hay.includes(q) && !seen.has(e.el)) {
-        seen.add(e.el);
-        matches.push(`- ${line}`);
-      }
+      if (e.kind !== 'text' && isInteractive(target, e.role)) score += 1;
+      if (score <= 0) continue;
+      seen.add(target);
+      const text =
+        e.kind === 'text'
+          ? `- text ${JSON.stringify(e.text)} in <${target.localName}${target.id ? '#' + target.id : ''}> [${refFor(target)}]`
+          : `- ${line}`;
+      scored.push({ score, order, text });
     }
-    return { matches };
+    scored.sort((a, b) => b.score - a.score || a.order - b.order);
+    return { matches: scored.slice(0, limit).map((s) => s.text), total: scored.length };
   }
 
   function describeEl(el) {
@@ -373,45 +425,247 @@
     return s;
   }
 
-  // ---- visual cue ------------------------------------------------------------------
+  // ---- presence: Claude's cursor, the working glow, the Stop button and banners ------
+  // Everything lives in one closed shadow root, so the page can't see or restyle it.
+  // Only trusted (real user) clicks on its buttons count.
 
-  let overlay = null;
-  let dot = null;
-  let overlayTimer = 0;
+  const TOP = window === window.top;
+  const ACCENT = '#d97757';
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  const STYLE = `
+    .glow { position: fixed; inset: 0; pointer-events: none; opacity: 0; transition: opacity .35s;
+      box-shadow: inset 0 0 0 2px rgba(217,119,87,.95), inset 0 0 26px 6px rgba(217,119,87,.42); }
+    .glow.on { opacity: 1; animation: breathe 2.4s ease-in-out infinite; }
+    @keyframes breathe { 50% { box-shadow: inset 0 0 0 2px rgba(217,119,87,.7), inset 0 0 40px 10px rgba(217,119,87,.26); } }
+    .pill { position: fixed; left: 50%; bottom: 18px; transform: translate(-50%, 8px); display: flex; align-items: center; gap: 10px;
+      max-width: 80vw; padding: 6px 6px 6px 12px; border-radius: 999px; background: #262624; color: #faf9f5;
+      font: 500 13px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; box-shadow: 0 6px 24px rgba(0,0,0,.28);
+      opacity: 0; pointer-events: none; transition: opacity .25s, transform .25s; }
+    .pill.on { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+    .spark { width: 9px; height: 9px; border-radius: 50%; background: ${ACCENT}; flex: none; animation: blink 1.2s ease-in-out infinite; }
+    @keyframes blink { 50% { opacity: .35; } }
+    .txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    button { font: 600 12px/1 system-ui, -apple-system, "Segoe UI", sans-serif; border: 0; border-radius: 999px; padding: 7px 12px; cursor: pointer; }
+    .stop { background: #faf9f5; color: #262624; flex: none; }
+    .stop:hover { background: #fff; }
+    .cursor { position: fixed; left: 0; top: 0; pointer-events: none; opacity: 0; transition: opacity .2s; will-change: transform; }
+    .cursor.on { opacity: 1; }
+    .cursor.glide { transition: transform .24s cubic-bezier(.2,.7,.2,1), opacity .2s; }
+    .tag { position: absolute; left: 15px; top: 19px; padding: 2px 7px; border-radius: 999px; background: ${ACCENT}; color: #fff;
+      font: 600 11px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; white-space: nowrap; }
+    .ripple { position: fixed; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; border: 2px solid ${ACCENT};
+      background: rgba(217,119,87,.18); pointer-events: none; animation: ripple .55s ease-out forwards; }
+    @keyframes ripple { from { transform: scale(.35); opacity: 1; } to { transform: scale(1.6); opacity: 0; } }
+    .trail { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; pointer-events: none; animation: fade 1.2s ease-out forwards; }
+    @keyframes fade { 0%, 60% { opacity: 1; } to { opacity: 0; } }
+    .mark { position: fixed; pointer-events: none; border: 2px solid ${ACCENT}; border-radius: 6px; box-shadow: 0 0 0 4px rgba(217,119,87,.22);
+      animation: fade 1.1s ease-out forwards; }
+    .hl { position: fixed; pointer-events: none; border: 3px solid ${ACCENT}; border-radius: 8px; box-shadow: 0 0 0 6px rgba(217,119,87,.3); }
+    .card { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); width: min(460px, calc(100vw - 32px)); box-sizing: border-box;
+      padding: 14px 16px; border-radius: 12px; background: #262624; color: #faf9f5; pointer-events: auto;
+      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; box-shadow: 0 10px 40px rgba(0,0,0,.35); border: 1px solid rgba(217,119,87,.7); }
+    .card .title { display: flex; gap: 8px; align-items: center; margin: 0 0 6px; font-weight: 600; }
+    .card .msg { margin: 0 0 12px; white-space: pre-wrap; word-break: break-word; }
+    .card .btns { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+    .card .primary { background: ${ACCENT}; color: #fff; }
+    .card .secondary { background: #3a3936; color: #faf9f5; }
+    .hidden { display: none !important; }
+  `;
 
-  function removeOverlay() {
-    clearTimeout(overlayTimer);
-    if (overlay && overlay.isConnected) overlay.remove();
+  const presence = { label: '', hidden: false, idleTimer: 0, cursorAt: null, cursorTimer: 0, banner: null, hlTimer: 0 };
+  let ov = null;
+
+  function el(tag, cls, parent) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (parent) parent.append(n);
+    return n;
   }
 
-  function flash(x, y) {
+  function svg(tag, attrs, parent) {
+    const n = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    if (parent) parent.append(n);
+    return n;
+  }
+
+  function buildOverlay() {
+    const host = document.createElement('fox-bridge-overlay');
+    host.setAttribute('data-fox-bridge', '');
+    host.style.cssText = 'all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;display:block;';
+    const root = host.attachShadow({ mode: 'closed' });
+    el('style', '', root).textContent = STYLE;
+    const glow = el('div', 'glow', root);
+    const hl = el('div', 'hl hidden', root);
+    const pill = el('div', 'pill', root);
+    el('span', 'spark', pill);
+    const txt = el('span', 'txt', pill);
+    const stop = el('button', 'stop', pill);
+    stop.type = 'button';
+    stop.textContent = 'Stop Claude';
+    stop.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      txt.textContent = 'Stopped. Resume from the Claudezilla toolbar button.';
+      browser.runtime.sendMessage({ type: 'presence:stop' }).catch(() => {});
+    });
+    const cursor = el('div', 'cursor', root);
+    const arrow = svg('svg', { width: 22, height: 26, viewBox: '0 0 22 26' }, cursor);
+    svg('path', { d: 'M2 1.5 L2 20 L7.2 15.3 L10.8 23.4 L14.2 21.9 L10.6 14 L17.4 14 Z', fill: ACCENT, stroke: '#fff', 'stroke-width': 1.6, 'stroke-linejoin': 'round' }, arrow);
+    el('span', 'tag', cursor).textContent = 'Claude';
+    const card = el('div', 'card hidden', root);
+    const title = el('div', 'title', card);
+    el('span', 'spark', title);
+    const titleText = el('span', '', title);
+    const msg = el('div', 'msg', card);
+    const btns = el('div', 'btns', card);
+    return { host, root, glow, hl, pill, txt, cursor, card, titleText, msg, btns };
+  }
+
+  function overlay() {
+    if (!ov) ov = buildOverlay();
+    if (!ov.host.isConnected) {
+      const parent = document.documentElement || document.body;
+      if (parent) parent.appendChild(ov.host);
+      else document.addEventListener('DOMContentLoaded', () => overlay(), { once: true });
+    }
+    ov.host.style.display = presence.hidden ? 'none' : 'block';
+    return ov;
+  }
+
+  const calm = () => document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // A session acted on this tab: glow and the Stop pill (top frame), for a few seconds.
+  function showActive(label, summary) {
+    if (label != null) presence.label = String(label);
+    const o = overlay();
+    if (TOP) {
+      o.glow.classList.add('on');
+      o.pill.classList.add('on');
+      const who = presence.label ? `Claude · ${presence.label}` : 'Claude';
+      o.txt.textContent = summary
+        ? `${who}: ${String(summary).slice(0, 90)}`
+        : `Claude is working${presence.label ? ` · ${presence.label}` : ''}`;
+    }
+    clearTimeout(presence.idleTimer);
+    presence.idleTimer = setTimeout(goIdle, 5000);
+  }
+
+  function goIdle() {
+    if (!ov) return;
+    ov.glow.classList.remove('on');
+    ov.pill.classList.remove('on');
+    ov.cursor.classList.remove('on');
+    presence.cursorAt = null;
+    setTimeout(() => {
+      if (ov && !presence.banner && !ov.glow.classList.contains('on') && ov.host.isConnected) ov.host.remove();
+    }, 500);
+  }
+
+  // Screenshots and GIF frames show the page without the overlay.
+  function setHidden(h) {
+    presence.hidden = !!h;
+    if (ov) ov.host.style.display = h ? 'none' : 'block';
+  }
+
+  async function moveCursor(x, y, { wait = true } = {}) {
     try {
-      if (!overlay) {
-        overlay = document.createElement('fox-bridge-overlay');
-        overlay.setAttribute('data-fox-bridge', '');
-        overlay.style.cssText = 'all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
-        const root = overlay.attachShadow({ mode: 'closed' });
-        const frame = document.createElement('div');
-        frame.style.cssText =
-          'position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 0 3px rgba(232,116,59,.85),inset 0 0 22px rgba(232,116,59,.35);';
-        dot = document.createElement('div');
-        dot.style.cssText =
-          'position:fixed;width:18px;height:18px;margin:-11px 0 0 -11px;border-radius:50%;border:2px solid #e8743b;background:rgba(232,116,59,.3);pointer-events:none;display:none;';
-        root.append(frame, dot);
-      }
-      if (!overlay.isConnected) (document.documentElement || document.body).appendChild(overlay);
-      if (x != null && y != null) {
-        dot.style.left = `${x}px`;
-        dot.style.top = `${y}px`;
-        dot.style.display = 'block';
-      } else {
-        dot.style.display = 'none';
-      }
-      clearTimeout(overlayTimer);
-      overlayTimer = setTimeout(removeOverlay, 1500);
+      const o = overlay();
+      const c = o.cursor;
+      const glide = presence.cursorAt && !calm();
+      c.classList.toggle('glide', !!glide);
+      c.style.transform = `translate(${Math.round(x - 2)}px, ${Math.round(y - 1)}px)`;
+      c.classList.add('on');
+      presence.cursorAt = { x, y };
+      clearTimeout(presence.cursorTimer);
+      presence.cursorTimer = setTimeout(() => ov && ov.cursor.classList.remove('on'), 6000);
+      if (glide && wait) await new Promise((r) => setTimeout(r, 260));
     } catch {
       // The cue is cosmetic.
     }
+  }
+
+  function ripple(x, y) {
+    try {
+      const r = el('div', 'ripple', overlay().root);
+      r.style.left = `${x}px`;
+      r.style.top = `${y}px`;
+      setTimeout(() => r.remove(), 700);
+    } catch {}
+  }
+
+  function trail(x1, y1, x2, y2) {
+    try {
+      const s = svg('svg', { class: 'trail' }, overlay().root);
+      const defs = svg('defs', {}, s);
+      const m = svg('marker', { id: 'fzh', markerWidth: 8, markerHeight: 8, refX: 6, refY: 4, orient: 'auto' }, defs);
+      svg('path', { d: 'M0,0 L8,4 L0,8 Z', fill: ACCENT }, m);
+      svg('line', { x1, y1, x2, y2, stroke: ACCENT, 'stroke-width': 3, 'stroke-dasharray': '6 5', 'marker-end': 'url(#fzh)' }, s);
+      setTimeout(() => s.remove(), 1300);
+    } catch {}
+  }
+
+  // Typing, keys, form_input and uploads: outline the element and park the cursor there.
+  function markElement(target) {
+    try {
+      if (!target || target.nodeType !== 1 || target === document.body || target === document.documentElement) return;
+      const r = target.getBoundingClientRect();
+      if (!r.width && !r.height) return;
+      const m = el('div', 'mark', overlay().root);
+      Object.assign(m.style, { left: `${r.left - 3}px`, top: `${r.top - 3}px`, width: `${r.width + 2}px`, height: `${r.height + 2}px` });
+      setTimeout(() => m.remove(), 1200);
+      moveCursor(r.left + Math.min(14, r.width / 2), r.top + r.height / 2, { wait: false });
+    } catch {}
+  }
+
+  // A request to the user (help with a step, or permission for a site), shown at the
+  // top of the tab until answered. The background page re-shows it after a navigation.
+  function showBanner(spec) {
+    if (!TOP) return { text: 'Banners show in the top frame only.' };
+    presence.banner = spec;
+    const o = overlay();
+    o.titleText.textContent = spec.title || 'Claude needs you';
+    o.msg.textContent = spec.message || '';
+    o.btns.replaceChildren(
+      ...(spec.buttons || []).map((b) => {
+        const btn = el('button', b.primary ? 'primary' : 'secondary');
+        btn.type = 'button';
+        btn.textContent = b.label;
+        btn.addEventListener('click', (e) => {
+          if (!e.isTrusted) return;
+          browser.runtime.sendMessage({ type: 'banner:answer', id: spec.id, button: b.id }).catch(() => {});
+          hideBanner(spec.id);
+        });
+        return btn;
+      }),
+    );
+    o.card.classList.remove('hidden');
+    clearInterval(presence.hlTimer);
+    o.hl.classList.add('hidden');
+    let target = null;
+    try {
+      if (spec.ref) target = resolveRef(spec.ref);
+    } catch {}
+    if (target) {
+      if (innerHeight > 0) target.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const place = () => {
+        if (!target.isConnected) return o.hl.classList.add('hidden');
+        const r = target.getBoundingClientRect();
+        Object.assign(o.hl.style, { left: `${r.left - 6}px`, top: `${r.top - 6}px`, width: `${r.width + 6}px`, height: `${r.height + 6}px` });
+        o.hl.classList.remove('hidden');
+      };
+      place();
+      presence.hlTimer = setInterval(place, 250);
+    }
+    return { text: 'shown' };
+  }
+
+  function hideBanner(id) {
+    if (!presence.banner || (id && presence.banner.id !== id)) return;
+    presence.banner = null;
+    clearInterval(presence.hlTimer);
+    if (!ov) return;
+    ov.card.classList.add('hidden');
+    ov.hl.classList.add('hidden');
   }
 
   // ---- pointer ----------------------------------------------------------------------
@@ -590,7 +844,7 @@
     return /^https?:/i.test(href) ? { anchor: a, href } : null;
   }
 
-  function pointer({ action, x, y, ref, modifiers }) {
+  async function pointer({ action, x, y, ref, modifiers }) {
     let el;
     let px = x;
     let py = y;
@@ -613,7 +867,9 @@
       if (d) return d;
     }
     const m = mods(modifiers);
-    flash(px, py);
+    await moveCursor(px, py);
+    if (!el.isConnected) return { error: `The element at (${Math.round(px)}, ${Math.round(py)}) went away before the click.` };
+    if (action !== 'hover') ripple(px, py);
     const at = `at (${Math.round(px)}, ${Math.round(py)})`;
     if (action === 'hover') {
       hoverTo(el, px, py, m);
@@ -636,19 +892,19 @@
       };
       window.addEventListener('click', blocker, { once: true });
     }
+    // Checked before clicking: a button often disables itself once clicked, while its
+    // request runs. Class names such as "disabled" don't count, only the real state.
+    const off = el.matches(':disabled') || !!el.closest('[aria-disabled="true"]');
     clickSeq(el, px, py, m, 0, count);
     if (blocker) window.removeEventListener('click', blocker);
     if (count === 3) selectAllIn(el);
     const verb = count === 1 ? 'Clicked' : count === 2 ? 'Double-clicked' : 'Triple-clicked';
-    // Class names such as "disabled" in the description don't mean the element is: say so
-    // only when it really is, so the absence of this note means the click went through.
-    const off = el.matches(':disabled') || el.closest('[aria-disabled="true"]');
     const out = { text: `${verb} ${describeEl(el)} ${at}.${off ? ' The element is disabled, so the click probably did nothing.' : ''}` };
     if (blocker && blocker.open) out.openTab = link.href;
     return out;
   }
 
-  function drag({ x1, y1, x2, y2 }) {
+  async function drag({ x1, y1, x2, y2 }) {
     const src = deepElementFromPoint(x1, y1);
     if (!src) return { error: 'Nothing at the start point.' };
     if (isFrame(src)) {
@@ -656,13 +912,14 @@
       const d = delegate(src, { x1: x1 - o.x, y1: y1 - o.y, x2: x2 - o.x, y2: y2 - o.y });
       if (d) return d;
     }
-    flash(x1, y1);
+    await moveCursor(x1, y1);
+    ripple(x1, y1);
     hoverTo(src, x1, y1, {});
     fireMouse(src, 'pointerdown', x1, y1, { buttons: 1 });
     fireMouse(src, 'mousedown', x1, y1, { buttons: 1 });
     const draggable = src.closest('[draggable="true"]') || (src.localName === 'img' ? src : null) || src.closest('a[href]');
-    const dt = draggable ? new DataTransfer() : null;
-    if (draggable) draggable.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, composed: true, clientX: x1, clientY: y1, dataTransfer: dt }));
+    const dt = draggable ? pageTransfer([]) : null;
+    if (draggable) draggable.dispatchEvent(dragEvent('dragstart', { bubbles: true, cancelable: true, composed: true, clientX: x1, clientY: y1, dataTransfer: dt }));
     let over = src;
     const steps = 10;
     for (let i = 1; i <= steps; i++) {
@@ -672,18 +929,19 @@
       fireMouse(under, 'pointermove', x, y, { buttons: 1 });
       fireMouse(under, 'mousemove', x, y, { buttons: 1 });
       if (dt) {
-        if (under !== over) under.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt }));
-        under.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt }));
+        if (under !== over) under.dispatchEvent(dragEvent('dragenter', { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt }));
+        under.dispatchEvent(dragEvent('dragover', { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt }));
       }
       over = under;
     }
     if (dt) {
-      over.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, clientX: x2, clientY: y2, dataTransfer: dt }));
-      draggable.dispatchEvent(new DragEvent('dragend', { bubbles: true, composed: true, clientX: x2, clientY: y2, dataTransfer: dt }));
+      over.dispatchEvent(dragEvent('drop', { bubbles: true, cancelable: true, composed: true, clientX: x2, clientY: y2, dataTransfer: dt }));
+      draggable.dispatchEvent(dragEvent('dragend', { bubbles: true, composed: true, clientX: x2, clientY: y2, dataTransfer: dt }));
     }
     fireMouse(over, 'pointerup', x2, y2);
     fireMouse(over, 'mouseup', x2, y2);
-    flash(x2, y2);
+    trail(x1, y1, x2, y2);
+    moveCursor(x2, y2, { wait: false });
     return { text: `Dragged from ${describeEl(src)} to ${describeEl(over)}.` };
   }
 
@@ -943,7 +1201,7 @@
   function keys({ keys: seq, repeat = 1 }) {
     const d = frameDelegateForFocus();
     if (d) return d;
-    flash();
+    markElement(deepActive());
     const done = [];
     for (let r = 0; r < Math.min(repeat, 100); r++) {
       for (const combo of String(seq).trim().split(/\s+/)) if (combo) done.push(pressCombo(combo));
@@ -954,7 +1212,7 @@
   function typeText({ text }) {
     const d = frameDelegateForFocus();
     if (d) return d;
-    flash();
+    markElement(deepActive());
     let el = deepActive();
     const target = el;
     const editable = isEditable(el);
@@ -1024,7 +1282,7 @@
     const wx = x != null ? x : innerWidth / 2;
     const wy = y != null ? y : innerHeight / 2;
     const target = el || document.body || document.documentElement;
-    flash(wx, wy);
+    moveCursor(wx, wy, { wait: false });
     const notCancelled = target.dispatchEvent(
       new WheelEvent('wheel', { bubbles: true, cancelable: true, composed: true, view: window, clientX: wx, clientY: wy, deltaX: dx, deltaY: dy, deltaMode: 0 }),
     );
@@ -1050,8 +1308,8 @@
     const el = resolveRef(ref);
     const tag = el.localName;
     const type = (el.getAttribute('type') || '').toLowerCase();
-    el.scrollIntoView({ block: 'center', behavior: 'instant' });
-    flash();
+    if (innerHeight > 0) el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    markElement(el);
     if (tag === 'select') {
       const want = (Array.isArray(value) ? value : [value]).map((v) => String(v));
       let hits = 0;
@@ -1120,10 +1378,7 @@
     return all.length === 1 ? all[0] : null;
   }
 
-  function upload({ ref, files }) {
-    const el = resolveRef(ref);
-    const input = findFileInput(el);
-    if (!input) return { error: `No file input at or near ${describeEl(el)}.` };
+  function transferOf(files) {
     const dt = new DataTransfer();
     for (const f of files || []) {
       const bin = atob(f.data);
@@ -1131,11 +1386,67 @@
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       dt.items.add(new File([bytes], f.name, { type: f.type || 'application/octet-stream' }));
     }
-    input.files = dt.files;
+    return dt;
+  }
+
+  function upload({ ref, files }) {
+    const el = resolveRef(ref);
+    const input = findFileInput(el);
+    if (!input) return { error: `No file input at or near ${describeEl(el)}.` };
+    input.files = transferOf(files).files;
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
-    flash();
+    markElement(input.offsetParent ? input : el);
     return { text: `Attached ${(files || []).map((f) => f.name).join(', ')} to ${describeEl(input)}.` };
+  }
+
+  // Drag events the page can read. Firefox hides the files of a DataTransfer made in
+  // the content script from the page, so the transfer and the events are made in the
+  // page's compartment (this works under a strict CSP too: nothing is evaluated).
+  function pageTransfer(files) {
+    try {
+      const win = window.wrappedJSObject;
+      const dt = new win.DataTransfer();
+      for (const f of files || []) {
+        const bin = atob(f.data);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        dt.items.add(new win.File(cloneInto([bytes], window), f.name, cloneInto({ type: f.type || 'application/octet-stream' }, window)));
+      }
+      return dt;
+    } catch {
+      return transferOf(files);
+    }
+  }
+
+  function dragEvent(type, init) {
+    try {
+      return new window.wrappedJSObject.DragEvent(type, cloneInto(init, window, { wrapReflectors: true }));
+    } catch {
+      return new DragEvent(type, init);
+    }
+  }
+
+  // Drag-and-drop of files onto a drop target (upload_image with a coordinate).
+  async function dropFiles({ x, y, files }) {
+    const target = deepElementFromPoint(x, y);
+    if (!target) return { error: `Nothing at (${Math.round(x)}, ${Math.round(y)}) to drop on.` };
+    if (isFrame(target)) {
+      const o = frameOffset(target);
+      const d = delegate(target, { x: x - o.x, y: y - o.y });
+      if (d) return d;
+    }
+    await moveCursor(x, y);
+    const dt = pageTransfer(files);
+    const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt };
+    target.dispatchEvent(dragEvent('dragenter', init));
+    target.dispatchEvent(dragEvent('dragover', init));
+    const accepted = !target.dispatchEvent(dragEvent('drop', init));
+    ripple(x, y);
+    const names = (files || []).map((f) => f.name).join(', ');
+    return {
+      text: `Dropped ${names} on ${describeEl(target)} at (${Math.round(x)}, ${Math.round(y)}).${accepted ? '' : ' The page did not cancel the drop event, so it may not accept dropped files there.'}`,
+    };
   }
 
   // ---- text, eval, console --------------------------------------------------------
@@ -1149,7 +1460,7 @@
     return { text: `${document.title}\n${location.href}\n\n${t.slice(0, maxChars)}${more}` };
   }
 
-  function evalPage({ code, serializer }) {
+  function evalPage({ code, serializer, runner }) {
     return new Promise((resolve) => {
       const evt = `fox-bridge-eval-${Math.random().toString(36).slice(2)}`;
       let started = false;
@@ -1181,11 +1492,10 @@
         document.dispatchEvent(new CustomEvent(${JSON.stringify(`${evt}-start`)}));
         const __src = ${JSON.stringify(code)};
         const __ser = ${serializer};
+        const __run = ${runner};
         let r;
         try {
-          let v;
-          try { v = (0, eval)(__src); }
-          catch (e) { if (!(e instanceof SyntaxError)) throw e; v = (0, eval)('(async () => {\\n' + __src + '\\n})()'); }
+          let v = await __run(__src, (s) => (0, eval)(s));
           if (v && typeof v.then === 'function') v = await v;
           r = { ok: true, value: __ser(v) };
         } catch (e) { r = { ok: false, error: String(e && e.message ? e.name + ': ' + e.message : e) }; }
@@ -1284,8 +1594,24 @@
   async function handle(msg) {
     switch (msg.op) {
       case 'viewport':
-        if (msg.hideOverlay) removeOverlay();
+        if (msg.hideOverlay) setHidden(true);
         return { width: innerWidth, height: innerHeight, scrollX, scrollY, dpr: devicePixelRatio };
+      case 'presence':
+        showActive(msg.label, msg.summary);
+        return { ok: true };
+      case 'presence_hide':
+        setHidden(true);
+        return { ok: true };
+      case 'presence_show':
+        setHidden(false);
+        return { ok: true };
+      case 'banner_show':
+        return showBanner(msg.spec);
+      case 'banner_hide':
+        hideBanner(msg.id);
+        return { ok: true };
+      case 'drop_files':
+        return dropFiles(msg);
       case 'capture':
         startCapture();
         return { ok: true };

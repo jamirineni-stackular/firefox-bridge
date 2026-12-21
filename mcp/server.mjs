@@ -2,18 +2,24 @@
 // Claudezilla MCP server (stdio). Claude Code starts one per session; it connects to
 // the native host's pipe, which Firefox keeps open while the extension runs.
 import net from 'node:net';
+import os from 'node:os';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { VERSION, pipePath, readLines, encodeLine } from '../shared/framing.mjs';
-import { TOOLS, INSTRUCTIONS, timeoutFor } from './tools.mjs';
+import { VERSION, pipePath, listBrowsers, readLines, encodeLine } from '../shared/framing.mjs';
+import { TOOLS, INSTRUCTIONS, timeoutFor, LOCAL_TOOLS } from './tools.mjs';
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_UPLOAD = 20 * 1024 * 1024;
+const OUT_DIR = path.join(os.tmpdir(), 'claudezilla');
+// Names this session's tab group in Firefox ("Claude · <label>"); session_name renames it.
+const SESSION_LABEL = process.env.CLAUDEZILLA_SESSION_NAME || path.basename(process.cwd()) || '';
 
 // ---- connection to the native host -------------------------------------------
 
 let sock = null;
+let sockPipe = null;
 let connecting = null;
+let target = null; // a browser picked with select_browser / switch_browser
 let nextId = 1;
 const waiting = new Map();
 
@@ -25,43 +31,37 @@ function notRunning(err) {
   );
 }
 
-function connectBridge() {
-  if (sock && !sock.destroyed) return Promise.resolve(sock);
-  if (connecting) return connecting;
-  connecting = new Promise((resolve, reject) => {
-    const s = net.connect(pipePath());
-    s.on('error', () => {});
-    s.once('error', (err) => {
-      connecting = null;
-      reject(notRunning(err));
-    });
-    s.once('connect', () => {
-      sock = s;
-      connecting = null;
-      resolve(s);
-    });
-    s.on('close', () => {
-      if (sock === s) sock = null;
-      for (const w of waiting.values()) {
-        clearTimeout(w.timer);
-        w.reject(new Error('Firefox closed the connection (Firefox quit, or the extension was reloaded).'));
-      }
-      waiting.clear();
-    });
-    readLines(s, (msg) => {
-      const w = waiting.get(msg.id);
-      if (!w) return;
-      waiting.delete(msg.id);
-      clearTimeout(w.timer);
-      if (msg.error) w.reject(new Error(msg.error));
-      else w.resolve(msg.result);
-    });
-  });
-  return connecting;
+// The pipes to try, in order: a pinned test pipe, the chosen browser, else the default
+// pipe and then any other running browser.
+function candidatePipes() {
+  if (process.env.FOX_BRIDGE_PIPE) return [process.env.FOX_BRIDGE_PIPE];
+  if (target) return [target.pipe];
+  const others = listBrowsers()
+    .map((b) => b.pipe)
+    .filter((p) => p !== pipePath());
+  return [pipePath(), ...others];
 }
 
-async function bridge(method, params, timeoutMs) {
-  const s = await connectBridge();
+function openPipe(pipe, onMessage) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(pipe);
+    s.on('error', () => {});
+    s.once('error', reject);
+    s.once('connect', () => resolve(s));
+    readLines(s, onMessage);
+  });
+}
+
+function settle(msg) {
+  const w = waiting.get(msg.id);
+  if (!w) return;
+  waiting.delete(msg.id);
+  clearTimeout(w.timer);
+  if (msg.error) w.reject(new Error(msg.error));
+  else w.resolve(msg.result);
+}
+
+function sendOn(s, method, params, timeoutMs) {
   const id = nextId++;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -71,6 +71,117 @@ async function bridge(method, params, timeoutMs) {
     waiting.set(id, { resolve, reject, timer });
     s.write(encodeLine({ id, method, params }));
   });
+}
+
+function connectBridge() {
+  if (sock && !sock.destroyed) return Promise.resolve(sock);
+  if (connecting) return connecting;
+  connecting = (async () => {
+    let lastErr = null;
+    for (const pipe of candidatePipes()) {
+      let s;
+      try {
+        s = await openPipe(pipe, settle);
+      } catch (e) {
+        lastErr = e;
+        continue;
+      }
+      s.on('close', () => {
+        if (sock === s) {
+          sock = null;
+          sockPipe = null;
+        }
+        for (const w of waiting.values()) {
+          clearTimeout(w.timer);
+          w.reject(new Error('Firefox closed the connection (Firefox quit, or the extension was reloaded).'));
+        }
+        waiting.clear();
+      });
+      sock = s;
+      sockPipe = pipe;
+      await sendOn(s, 'session_hello', { label: SESSION_LABEL }, 5000).catch(() => {});
+      return s;
+    }
+    throw notRunning(lastErr || new Error('no browser'));
+  })().finally(() => {
+    connecting = null;
+  });
+  return connecting;
+}
+
+async function bridge(method, params, timeoutMs) {
+  return sendOn(await connectBridge(), method, params, timeoutMs);
+}
+
+function dropConnection() {
+  if (sock) sock.destroy();
+  sock = null;
+  sockPipe = null;
+}
+
+// ---- browsers -------------------------------------------------------------------
+
+function browsers() {
+  if (process.env.FOX_BRIDGE_PIPE) {
+    return [{ pid: 'test', name: 'Test Firefox (FOX_BRIDGE_PIPE)', pipe: process.env.FOX_BRIDGE_PIPE, platform: process.platform }];
+  }
+  return listBrowsers();
+}
+
+async function listConnectedBrowsers() {
+  const list = browsers();
+  if (!list.length) return 'No Firefox with Claudezilla is running on this computer.';
+  const lines = list.map((b) => {
+    const inUse = sockPipe ? b.pipe === sockPipe : target ? b.pipe === target.pipe : !!b.primary;
+    return `deviceId=${b.pid} name="${b.name || 'Firefox'}" platform=${b.platform || process.platform} onThisComputer=true${b.version ? ` claudezilla=${b.version}` : ''}${inUse ? ' [inUse]' : ''}`;
+  });
+  return lines.join('\n');
+}
+
+async function selectBrowser({ deviceId }) {
+  const b = browsers().find((x) => String(x.pid) === String(deviceId));
+  if (!b) throw new Error(`No browser with deviceId ${deviceId}. Call list_connected_browsers.`);
+  target = { pipe: b.pipe, pid: b.pid, name: b.name };
+  dropConnection();
+  await connectBridge();
+  return `This session now uses "${b.name || 'Firefox'}" (deviceId=${b.pid}).`;
+}
+
+// Ask every running Firefox; the one where the user clicks "Use this Firefox" wins.
+async function switchBrowser() {
+  const list = browsers();
+  if (!list.length) throw new Error('No Firefox with Claudezilla is running on this computer.');
+  const opened = [];
+  const ask = (b) =>
+    new Promise((resolve, reject) => {
+      let s;
+      const id = 1;
+      openPipe(b.pipe, (msg) => {
+        if (msg.id !== id) return;
+        if (msg.error) reject(new Error(msg.error));
+        else resolve(b);
+      }).then((sock2) => {
+        s = sock2;
+        opened.push(s);
+        s.write(encodeLine({ id, method: 'pair_request', params: { label: SESSION_LABEL } }));
+        s.on('close', () => reject(new Error('closed')));
+      }, reject);
+    });
+  let chosen;
+  let timer;
+  const deadline = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error('timeout')), 120000)));
+  try {
+    chosen = await Promise.race([Promise.any(list.map(ask)), deadline]);
+  } catch {
+    throw new Error('Nobody chose a browser within 2 minutes (or every browser declined). Ask the user which Firefox to use.');
+  } finally {
+    clearTimeout(timer);
+    for (const s of opened) s.destroy();
+  }
+  target = { pipe: chosen.pipe, pid: chosen.pid, name: chosen.name };
+  dropConnection();
+  await connectBridge();
+  return `The user chose "${chosen.name || 'Firefox'}" (deviceId=${chosen.pid}); this session now uses it.`;
 }
 
 // ---- tools -----------------------------------------------------------------
@@ -102,14 +213,70 @@ async function withFiles(args) {
   return { ...rest, files };
 }
 
+// Writes a file to disk: an absolute name as given, else under <temp>/claudezilla.
+async function saveFile(name, base64) {
+  const file = path.isAbsolute(name) ? name : path.join(OUT_DIR, path.basename(name));
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, Buffer.from(base64, 'base64'));
+  return file;
+}
+
+async function runBatch(actions) {
+  if (!Array.isArray(actions) || !actions.length) throw new Error('actions must be a non-empty list of {name, input}.');
+  const content = [];
+  for (const [i, a] of actions.entries()) {
+    const name = a && a.name;
+    if (!name || name === 'browser_batch') {
+      content.push({ type: 'text', text: `[${i + 1}/${actions.length}] ${name ? 'browser_batch cannot be nested' : 'missing name'}.` });
+      return { content, isError: true };
+    }
+    const r = await callTool(name, (a && a.input) || {});
+    content.push({ type: 'text', text: `[${i + 1}/${actions.length}] ${name}${r.isError ? ' failed' : ''}:` }, ...r.content);
+    if (r.isError) {
+      if (i + 1 < actions.length) content.push({ type: 'text', text: `Stopped at item ${i + 1}; the remaining ${actions.length - i - 1} did not run.` });
+      return { content, isError: true };
+    }
+  }
+  return { content };
+}
+
+async function callLocal(name, args) {
+  switch (name) {
+    case 'browser_batch':
+      return runBatch(args.actions);
+    case 'list_connected_browsers':
+      return { content: [{ type: 'text', text: await listConnectedBrowsers() }] };
+    case 'select_browser':
+      return { content: [{ type: 'text', text: await selectBrowser(args) }] };
+    case 'switch_browser':
+      return { content: [{ type: 'text', text: await switchBrowser() }] };
+    default:
+      throw new Error(`Unknown local tool ${name}`);
+  }
+}
+
 async function callTool(name, args) {
   if (!TOOLS.some((t) => t.name === name)) {
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
   }
   try {
+    if (LOCAL_TOOLS.has(name)) return await callLocal(name, args);
     const params = name === 'file_upload' ? await withFiles(args) : args;
     const result = await bridge(name, params, timeoutFor(name, args));
-    return { content: result.content || [{ type: 'text', text: String(result.text ?? '') }], isError: !!result.isError };
+    const content = result.content || [{ type: 'text', text: String(result.text ?? '') }];
+    if (result.file) {
+      const where = await saveFile(args.filename && path.isAbsolute(args.filename) ? args.filename : result.file.name, result.file.data);
+      content.push({ type: 'text', text: `Saved to ${where}` });
+    }
+    if (args.save_to_disk) {
+      const img = content.find((c) => c.type === 'image');
+      if (img) {
+        const ext = img.mimeType === 'image/png' ? 'png' : 'jpg';
+        const where = await saveFile(`${args.action || 'image'}-${Date.now()}.${ext}`, img.data);
+        content.push({ type: 'text', text: `Saved to ${where}` });
+      }
+    }
+    return { content, isError: !!result.isError };
   } catch (e) {
     return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
   }

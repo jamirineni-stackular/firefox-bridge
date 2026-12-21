@@ -3,22 +3,56 @@
   <head>
     <meta charset="utf-8" />
     <style>
-      body { font: 13px/1.4 system-ui, sans-serif; width: 300px; margin: 0; padding: 14px; color: #1f2937; }
+      body { font: 13px/1.4 system-ui, sans-serif; width: 340px; margin: 0; padding: 14px; color: #1f2937; }
       h1 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
       h1 img { width: 20px; height: 20px; }
       .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
       .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
       .detail { color: #6b7280; font-size: 12px; margin: 4px 0 10px; }
       button { width: 100%; padding: 8px; border-radius: 6px; border: 1px solid #d1d5db; background: #f9fafb; font: inherit; cursor: pointer; }
-      button.paused { background: #e8743b; color: #fff; border-color: #e8743b; }
+      button.paused, button.primary { background: #d97757; color: #fff; border-color: #d97757; }
+      .pair { border: 1px solid #d97757; border-radius: 8px; padding: 10px; margin: 8px 0 12px; background: #fff7f3; }
+      .pair p { margin: 0 0 8px; }
+      .pair .btns { display: flex; gap: 6px; }
+      details { margin-top: 12px; border-top: 1px solid #e5e7eb; padding-top: 8px; }
+      summary { cursor: pointer; font-weight: 600; }
+      label { display: block; margin: 8px 0 3px; font-size: 12px; color: #374151; }
+      input[type=text], textarea { width: 100%; box-sizing: border-box; font: 12px/1.4 ui-monospace, monospace; padding: 5px 6px; border: 1px solid #d1d5db; border-radius: 6px; }
+      textarea { height: 54px; resize: vertical; }
+      .radio { display: flex; gap: 6px; align-items: flex-start; margin: 3px 0; font-size: 12px; color: #1f2937; }
+      .radio input { margin-top: 2px; }
+      .hint { color: #6b7280; font-size: 11px; margin: 2px 0 0; }
+      .saved { color: #15803d; font-size: 12px; margin-left: 6px; }
       .foot { color: #9ca3af; font-size: 11px; margin-top: 10px; }
+      .hidden { display: none; }
     </style>
   </head>
   <body>
     <h1><img src="icons/icon.svg" alt="" /> Claudezilla</h1>
+    <div class="pair hidden" id="pair">
+      <p id="pairText"></p>
+      <div class="btns">
+        <button class="primary" id="pairYes" type="button">Use this Firefox</button>
+        <button id="pairNo" type="button">Not this one</button>
+      </div>
+    </div>
     <div class="row"><span class="dot" id="dot"></span><span id="status">…</span></div>
     <div class="detail" id="detail"></div>
     <button id="pause" type="button">Pause Claude's control</button>
+    <details id="settings">
+      <summary>Settings</summary>
+      <label for="name">Name of this browser (shown to Claude when several are connected)</label>
+      <input type="text" id="name" placeholder="Firefox" />
+      <label>Where Claude may act</label>
+      <div class="radio"><input type="radio" name="mode" id="modeAct" value="act" /><span>On any site, without asking</span></div>
+      <div class="radio"><input type="radio" name="mode" id="modeAsk" value="ask" /><span>Ask me in the page before Claude acts on a site I haven't allowed</span></div>
+      <label for="blocked">Blocked sites: Claude never acts on these</label>
+      <textarea id="blocked" placeholder="mybank.com&#10;*.paypal.com"></textarea>
+      <p class="hint">One per line. A site also covers its subdomains.</p>
+      <label for="allowed">Allowed sites (used when Claude must ask)</label>
+      <textarea id="allowed"></textarea>
+      <div class="row"><button id="save" type="button">Save settings</button><span class="saved hidden" id="saved">Saved</span></div>
+    </details>
     <div class="foot" id="foot"></div>
     <script src="popup.js"></script>
   </body>

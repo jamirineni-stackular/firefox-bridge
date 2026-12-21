@@ -42,6 +42,7 @@ function page(crossPort) {
 <div id="tall">tall</div>
 <a href="/page2.html" id="bottom-link">Go to page 2</a>
 <button id="off" disabled>Disabled button</button> <button id="lookoff" class="bolt-button disabled">Looks disabled</button>
+<div id="drop" style="width:220px;height:80px;border:2px dashed #888" ondragover="event.preventDefault()" ondrop="event.preventDefault(); this.textContent = 'dropped:' + event.dataTransfer.files[0].name">Drop here</div>
 <script>fetch('/api/ping').then(r => r.text()).then(t => console.log('ping', t)); console.error('fixture error line');</script>
 </body></html>`;
 }
@@ -88,7 +89,7 @@ const BASE = `http://127.0.0.1:${main.address().port}`;
 // Only ever talk to the test Firefox from scripts/dev-firefox.mjs, never the everyday one.
 const server = spawn(process.execPath, [path.join(root, 'mcp', 'server.mjs')], {
   stdio: ['pipe', 'pipe', 'inherit'],
-  env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath() },
+  env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath(), CLAUDEZILLA_SESSION_NAME: 'smoke' },
 });
 let buf = '';
 let nextId = 1;
@@ -132,6 +133,36 @@ async function call(name, args = {}) {
 }
 const js = async (code, tabId) => (await call('javascript_tool', { text: code, ...(tabId ? { tabId } : {}) })).text;
 
+// One call from a second, fresh session (its own MCP server), which has no tab yet.
+async function secondSession(name, args) {
+  const p = spawn(process.execPath, [path.join(root, 'mcp', 'server.mjs')], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...process.env, FOX_BRIDGE_PIPE: testPipePath(), CLAUDEZILLA_SESSION_NAME: 'smoke 2' },
+  });
+  let out = '';
+  const replies = new Map();
+  p.stdout.setEncoding('utf8');
+  p.stdout.on('data', (d) => {
+    out += d;
+    let i;
+    while ((i = out.indexOf('\n')) >= 0) {
+      const m = JSON.parse(out.slice(0, i));
+      out = out.slice(i + 1);
+      replies.get(m.id)?.(m);
+    }
+  });
+  const ask = (id, method, params) =>
+    new Promise((resolve) => {
+      replies.set(id, resolve);
+      p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  await ask(1, 'initialize', { protocolVersion: '2025-06-18' });
+  const m = await ask(2, 'tools/call', { name, arguments: args });
+  p.stdin.end();
+  const content = m.result.content || [];
+  return { text: content.filter((c) => c.type === 'text').map((c) => c.text).join('\n'), isError: !!m.result.isError };
+}
+
 let pass = 0;
 let fail = 0;
 function check(label, ok, detail = '') {
@@ -151,7 +182,7 @@ const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabiliti
 check('initialize', init.result && init.result.serverInfo.name === 'fox-bridge', JSON.stringify(init));
 server.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 const list = await rpc('tools/list', {});
-check('tools/list has 17 tools', list.result.tools.length === 17, list.result.tools.map((t) => t.name).join(', '));
+check('tools/list has 25 tools', list.result.tools.length === 25, list.result.tools.map((t) => t.name).join(', '));
 
 let r = await call('containers_create', { name: 'Fox Test A', color: 'orange', icon: 'fingerprint' });
 check('containers_create A', !r.isError, r.text);
@@ -322,6 +353,99 @@ check('clicking a disabled button says so', /is disabled/.test(r.text), r.text);
 r = await call('find', { query: 'Looks disabled' });
 r = await call('computer', { action: 'left_click', ref: refIn(r.text, /Looks disabled/) });
 check('a "disabled" class alone gets no warning', /Clicked/.test(r.text) && !/is disabled/.test(r.text), r.text);
+
+// ---- 0.2.0: tab groups, presence, find, REPL, images, GIF, batch, handoff --------
+
+r = await call('tabs_context');
+check("tabs go into the session's named tab group", new RegExp(`tabId=${tabA} [^\\n]*group="Claude · smoke"[^\\n]*in this session's group`).test(r.text), r.text);
+r = await call('session_name', { name: 'smoke run' });
+r = await call('tabs_context');
+check('session_name renames the tab group', /group="Claude · smoke run"/.test(r.text), r.text);
+r = await call('find', { query: 'send button' });
+check('find understands "send button"', /^- button "Send"/.test(r.text), r.text);
+r = await call('javascript_tool', { text: 'const a = await Promise.resolve(2);\na * 21' });
+check('javascript_tool returns the last expression after await', r.text.trim() === '42', r.text);
+r = await call('find', { query: 'Click me' });
+await call('computer', { action: 'hover', ref: refIn(r.text, /Click me|Clicked/), action_summary: 'Points at the counter' });
+r = await call('javascript_tool', {
+  world: 'isolated',
+  text: "const o = document.querySelector('fox-bridge-overlay').openOrClosedShadowRoot; [o.querySelector('.glow').className, o.querySelector('.pill').className, o.querySelector('.cursor').className, o.querySelector('.txt').textContent].join(' | ')",
+});
+check("the tab shows Claude's glow, Stop bar and cursor while a session works", /glow on \| pill on \| cursor (glide )?on( glide)? \| Claude is working · smoke run/.test(r.text), r.text);
+
+r = await call('computer', { action: 'screenshot', scale: 0.5, save_to_disk: true });
+const savedShot = ((/Saved to (.+)$/m.exec(r.text) || [])[1] || '').trim();
+check('screenshot scale and save_to_disk', /Shown at \d+x\d+; coordinates are in the full/.test(r.text) && savedShot && fs.existsSync(savedShot), r.text);
+const imageId = (/imageId: (screenshot_\d+)/.exec(r.text) || [])[1];
+r = await call('find', { query: 'Upload file' });
+r = await call('upload_image', { imageId, ref: refIn(r.text, /Upload file/) });
+check(
+  'upload_image to a file input',
+  (await js("(() => { const f = document.getElementById('file').files[0]; return f ? f.name + ' ' + f.type : 'none'; })()")) === 'image.png image/png',
+  r.text,
+);
+await js("document.getElementById('drop').scrollIntoView({ block: 'center' })");
+r = await call('computer', { action: 'screenshot' });
+const dropScale = Number((/, (\d+)x\d+\./.exec(r.text) || [])[1]) / Number(await js('innerWidth'));
+const dropId = (/imageId: (screenshot_\d+)/.exec(r.text) || [])[1];
+const dropRect = JSON.parse(await js("JSON.stringify(document.getElementById('drop').getBoundingClientRect())"));
+r = await call('upload_image', {
+  imageId: dropId,
+  coordinate: [(dropRect.x + dropRect.width / 2) * dropScale, (dropRect.y + dropRect.height / 2) * dropScale],
+  filename: 'drop.png',
+});
+check('upload_image by drag and drop', (await js("document.getElementById('drop').textContent")) === 'dropped:drop.png', r.text);
+
+r = await call('gif_creator', { action: 'start_recording' });
+await call('computer', { action: 'wait', duration: 0.2 });
+r = await call('find', { query: 'Click me' });
+await call('computer', { action: 'left_click', ref: refIn(r.text, /Click me|Clicked/), action_summary: 'Clicks the counter' });
+await call('navigate', { url: `${BASE}/page2.html` });
+await call('computer', { action: 'wait', duration: 0.2 });
+await call('gif_creator', { action: 'stop_recording' });
+const gifPath = path.join(outDir, 'smoke.gif');
+r = await call('gif_creator', { action: 'export', filename: gifPath });
+const gif = fs.existsSync(gifPath) ? fs.readFileSync(gifPath) : Buffer.alloc(0);
+const gifFrames = gif.toString('latin1').split('\x21\xf9\x04').length - 1;
+check('gif_creator export writes an animated GIF', gif.subarray(0, 6).toString() === 'GIF89a' && gifFrames >= 4, `${r.text} frames=${gifFrames}`);
+console.log(`      gif: ${gifPath}`);
+await call('gif_creator', { action: 'clear' });
+await call('navigate', { url: 'back' });
+
+r = await call('browser_batch', {
+  actions: [
+    { name: 'navigate', input: { url: `${BASE}/page2.html` } },
+    { name: 'get_page_text', input: {} },
+  ],
+});
+check('browser_batch runs steps in order', !r.isError && /\[2\/2\] get_page_text/.test(r.text) && /Page two/.test(r.text), r.text);
+r = await call('browser_batch', {
+  actions: [
+    { name: 'javascript_tool', input: { text: "throw new Error('stop here')" } },
+    { name: 'get_page_text', input: {} },
+  ],
+});
+check('browser_batch stops at the first error', r.isError && /Stopped at item 1/.test(r.text) && !/\[2\/2\]/.test(r.text), r.text);
+await call('navigate', { url: 'back' });
+
+r = await call('request_user_action', { message: 'Smoke test: nothing to do here.', timeout_seconds: 2, bring_to_front: false });
+check('request_user_action waits, then reports no answer', !r.isError && /No answer within 2 s/.test(r.text), r.text);
+
+r = await call('read_network_requests', { clear: true });
+r = await call('read_network_requests', {});
+check('read_network_requests clear', /No requests recorded/.test(r.text), r.text);
+
+r = await call('navigate', { url: `${BASE}/page2.html`, newTab: true, container: 'Fox Test A' });
+const newTabId = Number((/Opened tab (\d+)/.exec(r.text) || [])[1]);
+r = await call('tabs_context');
+check("navigate newTab opens a tab in the session's group", !!newTabId && new RegExp(`tabId=${newTabId} [^\\n]*in this session's group`).test(r.text), r.text);
+if (newTabId) await call('tabs_close', { tabId: newTabId });
+await call('tabs_select', { tabId: tabA });
+
+r = await call('list_connected_browsers');
+check('list_connected_browsers', /Test Firefox \(FOX_BRIDGE_PIPE\).*\[inUse\]/.test(r.text), r.text);
+r = await secondSession('get_page_text', {});
+check("a session without a tab never acts on the user's active tab", r.isError && /has no tab yet/.test(r.text), r.text);
 
 r = await call('navigate', { url: `${BASE}/data.json` });
 check("navigate to JSON notes Firefox's viewer", /built-in viewers/.test(r.text), r.text);

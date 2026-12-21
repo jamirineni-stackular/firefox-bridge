@@ -8,9 +8,13 @@
 // the Browser Console).
 import net from 'node:net';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   VERSION,
   pipePath,
+  altPipePath,
+  registryDir,
+  listBrowsers,
   readNative,
   encodeNative,
   framesForExtension,
@@ -18,7 +22,12 @@ import {
   encodeLine,
 } from '../shared/framing.mjs';
 
-const PIPE = pipePath();
+// FOX_BRIDGE_PIPE (the test Firefox) pins one pipe and waits for it. Otherwise the
+// first Firefox takes the default pipe and any other listens on its own, recorded in
+// the registry so MCP servers can list and pick browsers.
+const PINNED = !!process.env.FOX_BRIDGE_PIPE;
+let PIPE = pipePath();
+const started = Date.now();
 const log = (...a) => process.stderr.write(`[fox-bridge host] ${a.join(' ')}\n`);
 
 const clients = new Map(); // client id -> socket
@@ -38,8 +47,35 @@ function sendStatus() {
     state: listening ? 'listening' : 'pipe_busy',
     clients: clients.size,
     pipe: PIPE,
+    primary: PIPE === pipePath(),
     version: VERSION,
   });
+}
+
+const registryFile = () => path.join(registryDir(), `${process.pid}.json`);
+
+function writeRegistry() {
+  if (PINNED || !listening) return;
+  try {
+    fs.mkdirSync(registryDir(), { recursive: true });
+    const live = new Set(listBrowsers().map((b) => String(b.pid)));
+    for (const n of fs.readdirSync(registryDir())) {
+      if (n.endsWith('.json') && !live.has(n.slice(0, -5)) && n !== `${process.pid}.json`) fs.rmSync(path.join(registryDir(), n), { force: true });
+    }
+    const entry = {
+      pid: process.pid,
+      pipe: PIPE,
+      primary: PIPE === pipePath(),
+      name: (extension && extension.name) || 'Firefox',
+      version: extension && extension.version,
+      userAgent: extension && extension.userAgent,
+      platform: process.platform,
+      started,
+    };
+    fs.writeFileSync(registryFile(), JSON.stringify(entry, null, 2));
+  } catch (e) {
+    log('registry:', e.message);
+  }
 }
 
 let quitting = false;
@@ -50,6 +86,7 @@ function quit() {
     server.close();
   } catch {}
   for (const s of clients.values()) s.destroy();
+  if (!PINNED) fs.rmSync(registryFile(), { force: true });
   process.exit(0);
 }
 process.stdin.on('end', quit);
@@ -58,8 +95,14 @@ process.stdout.on('error', quit);
 
 readNative(process.stdin, (msg) => {
   if (msg.type === 'hello') {
-    extension = { version: msg.version, userAgent: msg.userAgent };
+    extension = { version: msg.version, userAgent: msg.userAgent, name: msg.name };
+    writeRegistry();
     sendStatus();
+    return;
+  }
+  if (msg.type === 'rename') {
+    if (extension) extension.name = msg.name;
+    writeRegistry();
     return;
   }
   if (msg.id != null && pending.has(msg.id)) {
@@ -98,6 +141,7 @@ function listen() {
     server.removeListener('error', onListenError);
     listening = true;
     log('listening on', PIPE);
+    writeRegistry();
     sendStatus();
   });
 }
@@ -109,6 +153,11 @@ function onListenError(err) {
     const probe = net.connect(PIPE);
     probe.once('connect', () => {
       probe.destroy();
+      if (!PINNED && PIPE === pipePath()) {
+        PIPE = altPipePath(process.pid);
+        listen();
+        return;
+      }
       busy(err);
     });
     probe.once('error', () => {
@@ -119,11 +168,17 @@ function onListenError(err) {
     });
     return;
   }
+  if (err.code === 'EADDRINUSE' && !PINNED && PIPE === pipePath()) {
+    // Another Firefox already serves the default pipe: take a pipe of our own.
+    PIPE = altPipePath(process.pid);
+    listen();
+    return;
+  }
   busy(err);
 }
 
-// Another Firefox instance (or profile) already serves the pipe. Keep trying, so
-// this one takes over when that one closes.
+// The pinned (test) pipe is taken: keep trying, so this host takes over when the
+// other one closes.
 function busy(err) {
   log('pipe busy:', err.code || err.message);
   sendStatus();

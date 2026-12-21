@@ -8,7 +8,7 @@ const VERSION = browser.runtime.getManifest().version;
 const MAX_EDGE = 1456; // longest screenshot edge sent to the model
 const MAX_PIXELS = 1150000;
 
-const state = { port: null, conn: 'disconnected', detail: '', clients: 0, paused: false };
+const state = { port: null, conn: 'disconnected', detail: '', clients: 0, paused: false, pauseReason: '' };
 const sessionTab = new Map(); // client id -> tab id
 const agentTabs = new Set(); // tabs any session has used (console capture runs there)
 const shots = new Map(); // tab id -> { scale }
@@ -20,6 +20,22 @@ const MAX_BODIES = 200;
 const REQ_BODY_CAP = 16 * 1024;
 const chunks = new Map();
 let retryMs = 2000;
+
+// Sessions (one per Claude Code MCP connection): name and colour of its tab group.
+const sessions = new Map(); // client id -> { label, color, groups: Map<windowId, groupId> }
+const GROUP_COLORS = ['orange', 'blue', 'purple', 'cyan', 'green', 'pink', 'yellow', 'red', 'grey'];
+const images = new Map(); // screenshot imageId -> { dataUrl, t }
+let nextImage = 1;
+const IMAGE_TTL = 10 * 60 * 1000;
+const recordings = new Map(); // client id -> { on, frames }
+const MAX_FRAMES = 150;
+const banners = new Map(); // tab id -> pending request shown in the page
+let nextBanner = 1;
+const pairing = { pending: null }; // a switch_browser request waiting for the user
+// Site permissions, set from the toolbar popup: act everywhere (default), or ask
+// before acting on a site not yet allowed. Blocked sites are never acted on.
+const sites = { mode: 'act', blocked: [], allowed: [] };
+let browserName = '';
 
 // ---- connection --------------------------------------------------------------
 
@@ -38,7 +54,7 @@ function connect() {
   port.onDisconnect.addListener((p) => {
     if (state.port === p) disconnected(p.error ? p.error.message : 'The native host exited.');
   });
-  port.postMessage({ type: 'hello', version: VERSION, userAgent: navigator.userAgent });
+  port.postMessage({ type: 'hello', version: VERSION, userAgent: navigator.userAgent, name: displayName() });
 }
 
 function disconnected(why) {
@@ -79,6 +95,10 @@ function onHostMessage(msg) {
   }
   if (msg.type === 'client_gone') {
     sessionTab.delete(msg.client);
+    sessions.delete(msg.client);
+    recordings.delete(msg.client);
+    for (const [tabId, b] of banners) if (b.client === msg.client) finishBanner(tabId, 'gone');
+    if (pairing.pending && pairing.pending.client === msg.client) finishPair('gone');
     return;
   }
   if (msg.id != null && msg.method) runCommand(msg);
@@ -87,12 +107,19 @@ function onHostMessage(msg) {
 async function runCommand(msg) {
   let reply;
   try {
-    if (state.paused) {
-      throw new Error('Claudezilla is paused in Firefox. Ask the user to resume it from the Claudezilla toolbar button.');
+    if (state.paused && msg.method !== 'session_hello') {
+      throw new Error(
+        state.pauseReason === 'stop'
+          ? 'The user pressed "Stop Claude" in Firefox. Stop working in the browser and ask the user how to continue; they resume Claudezilla from its toolbar button.'
+          : 'Claudezilla is paused in Firefox. Ask the user to resume it from the Claudezilla toolbar button.',
+      );
     }
     const fn = COMMANDS[msg.method];
     if (!fn) throw new Error(`Unknown command: ${msg.method}`);
-    const result = await fn(msg.params || {}, msg.client);
+    const params = msg.params || {};
+    const result = await fn(params, msg.client);
+    const rec = recordings.get(msg.client);
+    if (rec && rec.on && recordable(msg.method, params)) await recordFrame(msg.client, msg.method, params, result);
     reply = { id: msg.id, result: typeof result === 'string' ? text(result) : result };
   } catch (e) {
     reply = { id: msg.id, error: String((e && e.message) || e) };
@@ -104,10 +131,14 @@ function badge() {
   let label = '';
   let color = '#6b7280';
   let title = 'Claudezilla: ';
-  if (state.paused) {
+  if (pairing.pending) {
+    label = '?';
+    color = '#d97757';
+    title += 'a Claude Code session asks to use this Firefox. Click to answer.';
+  } else if (state.paused) {
     label = 'II';
     color = '#b45309';
-    title += 'paused';
+    title += state.pauseReason === 'stop' ? 'stopped from a page' : 'paused';
   } else if (state.conn === 'connected') {
     label = state.clients ? String(state.clients) : '';
     color = '#15803d';
@@ -179,23 +210,235 @@ function adopt(tab, client) {
   }
 }
 
-async function getTab(params, client) {
+// The tab a tool acts on: its tabId, else this session's current tab. Never the
+// user's active tab by default: a session works in tabs it opened or was given.
+async function getTab(params, client, { check = true } = {}) {
   const id = params.tabId ?? sessionTab.get(client);
-  if (id != null) {
-    try {
-      const t = await browser.tabs.get(id);
-      adopt(t, client);
-      return t;
-    } catch {
-      if (params.tabId != null) throw new Error(`No tab with id ${params.tabId}. Call tabs_context for current ids.`);
-      sessionTab.delete(client);
-    }
+  if (id == null) {
+    throw new Error(
+      'This session has no tab yet. Open one with tabs_create (or navigate with newTab: true), or pass a tabId from tabs_context.',
+    );
   }
-  const [t] = await browser.tabs.query({ active: true, lastFocusedWindow: true, windowType: 'normal' });
-  if (!t) throw new Error('No open tab. Use tabs_create.');
+  let t;
+  try {
+    t = await browser.tabs.get(id);
+  } catch {
+    if (params.tabId != null) throw new Error(`No tab with id ${params.tabId}. Call tabs_context for current ids.`);
+    sessionTab.delete(client);
+    throw new Error("This session's current tab was closed. Open another with tabs_create, or pass a tabId from tabs_context.");
+  }
+  if (check) await checkSite(t, client);
   adopt(t, client);
+  touch(t, client, params.action_summary);
   return t;
 }
+
+// ---- presence, sessions and tab groups -------------------------------------------
+
+function touch(tab, client, summary) {
+  browser.tabs.sendMessage(tab.id, { op: 'presence', label: sessionLabel(client), summary }, { frameId: 0 }).catch(() => {});
+}
+
+// Screenshots and GIF frames are taken without Claudezilla's own overlay.
+async function withoutOverlay(tabId, fn) {
+  await browser.tabs.sendMessage(tabId, { op: 'presence_hide' }).catch(() => {});
+  await sleep(30);
+  try {
+    return await fn();
+  } finally {
+    browser.tabs.sendMessage(tabId, { op: 'presence_show' }).catch(() => {});
+  }
+}
+
+function session(client) {
+  let s = sessions.get(client);
+  if (!s) {
+    const used = new Set([...sessions.values()].map((x) => x.color));
+    s = { label: '', color: GROUP_COLORS.find((c) => !used.has(c)) || 'orange', groups: new Map() };
+    sessions.set(client, s);
+  }
+  return s;
+}
+
+const sessionLabel = (client) => (sessions.get(client) || {}).label || '';
+const groupTitle = (client) => (sessionLabel(client) ? `Claude · ${sessionLabel(client)}` : 'Claude');
+
+function uniqueLabel(label, client) {
+  const base = String(label || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  if (!base) return '';
+  const taken = new Set([...sessions].filter(([c]) => c !== client).map(([, x]) => x.label));
+  if (!taken.has(base)) return base;
+  for (let i = 2; ; i++) if (!taken.has(`${base} ${i}`)) return `${base} ${i}`;
+}
+
+// Put a tab this session opened into the session's named tab group in its window.
+async function joinGroup(tab, client) {
+  if (!browser.tabs.group || !browser.tabGroups) return;
+  const s = session(client);
+  try {
+    let gid = s.groups.get(tab.windowId);
+    if (gid != null && !(await browser.tabGroups.get(gid).catch(() => null))) gid = null;
+    if (gid != null) {
+      await browser.tabs.group({ groupId: gid, tabIds: [tab.id] });
+      return;
+    }
+    gid = await browser.tabs.group({ tabIds: [tab.id] });
+    s.groups.set(tab.windowId, gid);
+    await browser.tabGroups.update(gid, { title: groupTitle(client), color: s.color });
+  } catch {
+    // Grouping is a convenience; the tab works without it.
+  }
+}
+
+async function retitleGroups(client) {
+  for (const gid of session(client).groups.values()) {
+    await browser.tabGroups.update(gid, { title: groupTitle(client) }).catch(() => {});
+  }
+}
+
+// Opens a tab for a session (tabs_create, navigate newTab, tabs_context createIfEmpty).
+async function openTab({ url, container, active = true }, client) {
+  const cookieStoreId = await resolveContainer(container);
+  const opts = { active: active !== false };
+  if (cookieStoreId) opts.cookieStoreId = cookieStoreId;
+  if (url) {
+    opts.url = normalizeUrl(url);
+    blockCheck(opts.url);
+  }
+  // The first load starts before the tab id is known, so register its early
+  // console capture now and hand it to the tab once created.
+  const preKey = `new:${Date.now()}:${Math.random()}`;
+  if (opts.url) await registerEarly(preKey, opts.url, cookieStoreId || 'firefox-default', false);
+  const tab = await browser.tabs.create(opts);
+  const pre = earlyCapture.get(preKey);
+  if (pre) {
+    earlyCapture.delete(preKey);
+    clearTimeout(pre.timer);
+    const key = `${tab.id}:0`;
+    if (earlyCapture.has(key)) {
+      if (pre.reg) pre.reg.unregister().catch(() => {});
+    } else {
+      pre.timer = setTimeout(() => dropEarly(key), 30000);
+      earlyCapture.set(key, pre);
+    }
+  }
+  adopt(tab, client);
+  await joinGroup(tab, client);
+  if (url) await waitForLoad(tab.id, 30000);
+  const t = await browser.tabs.get(tab.id).catch(() => tab);
+  touch(t, client);
+  const note = url ? await reachNote(t.id) : '';
+  return { tab: t, text: `Opened tab ${t.id} in ${await containerLabel(t)}: ${t.url}\nTitle: ${t.title}\nIt is now this session's current tab.${note}` };
+}
+
+// ---- site permissions -----------------------------------------------------------------
+
+function hostOf(url) {
+  try {
+    const u = new URL(url);
+    return /^(https?|wss?|ftp):$/.test(u.protocol) ? u.hostname.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function siteMatch(host, pattern) {
+  let p = String(pattern || '').trim().toLowerCase();
+  if (!p || !host) return false;
+  p = p.replace(/^[a-z]+:\/\//, '').replace(/[/:].*$/, '');
+  if (p.startsWith('*.')) p = p.slice(2);
+  return host === p || host.endsWith('.' + p);
+}
+
+const isBlocked = (host) => !!host && sites.blocked.some((p) => siteMatch(host, p));
+const isAllowed = (host) => !!host && sites.allowed.some((p) => siteMatch(host, p));
+
+function blockCheck(url) {
+  const host = hostOf(url);
+  if (isBlocked(host)) {
+    throw new Error(`The user blocked Claudezilla on ${host}. Don't work on this site: ask the user to do this step themselves.`);
+  }
+}
+
+async function checkSite(tab, client) {
+  const host = hostOf(tab.url);
+  if (!host) return;
+  blockCheck(tab.url);
+  if (sites.mode !== 'ask' || isAllowed(host)) return;
+  const answer = await askUser(
+    tab,
+    {
+      kind: 'permission',
+      title: 'Allow Claude on this site?',
+      message: `A Claude Code session (${groupTitle(client)}) wants to read and act on ${host}.`,
+      buttons: [
+        { id: 'allow', label: `Allow on ${host}`, primary: true },
+        { id: 'deny', label: 'Decline' },
+      ],
+    },
+    120000,
+    client,
+    `permission:${host}`,
+  );
+  if (answer === 'allow') {
+    if (!isAllowed(host)) sites.allowed.push(host);
+    await browser.storage.local.set({ sites });
+    return;
+  }
+  if (answer === 'deny') throw new Error(`The user declined to let Claude act on ${host}.`);
+  throw new Error(
+    `The user didn't answer the request to act on ${host} (${answer}). Ask them in chat; they can also allow sites from the Claudezilla toolbar button.`,
+  );
+}
+
+// ---- requests to the user (banners in the page) ------------------------------------
+
+function askUser(tab, spec, timeoutMs, client, key) {
+  const existing = banners.get(tab.id);
+  if (existing && existing.key === key) return existing.promise;
+  if (existing) finishBanner(tab.id, 'replaced');
+  const id = `b${nextBanner++}`;
+  let resolve;
+  const promise = new Promise((r) => (resolve = r));
+  const entry = { id, key, client, spec: { ...spec, id }, resolve, promise, timer: 0 };
+  entry.timer = setTimeout(() => finishBanner(tab.id, 'timeout'), timeoutMs);
+  banners.set(tab.id, entry);
+  sendBanner(tab.id, entry);
+  return promise;
+}
+
+function sendBanner(tabId, entry) {
+  browser.tabs.sendMessage(tabId, { op: 'banner_show', spec: entry.spec }, { frameId: 0 }).catch(() => {});
+}
+
+function finishBanner(tabId, answer) {
+  const b = banners.get(tabId);
+  if (!b) return;
+  banners.delete(tabId);
+  clearTimeout(b.timer);
+  browser.tabs.sendMessage(tabId, { op: 'banner_hide', id: b.id }, { frameId: 0 }).catch(() => {});
+  b.resolve(answer);
+}
+
+function notify(title, message, tabId) {
+  if (!browser.notifications) return;
+  browser.notifications
+    .create(`claudezilla-${tabId ?? 'x'}-${Date.now()}`, { type: 'basic', title, message: String(message).slice(0, 300), iconUrl: 'icons/icon-96.png' })
+    .catch(() => {});
+}
+
+// ---- switch_browser pairing ------------------------------------------------------------
+
+function finishPair(answer) {
+  const p = pairing.pending;
+  if (!p) return;
+  pairing.pending = null;
+  clearTimeout(p.timer);
+  p.resolve(answer);
+  badge();
+}
+
+const displayName = () => browserName || `Firefox ${(/Firefox\/([\d.]+)/.exec(navigator.userAgent) || [])[1] || ''}`.trim();
 
 function waitForLoad(tabId, timeout = 30000) {
   return new Promise((resolve) => {
@@ -354,44 +597,63 @@ async function imageSize(dataUrl) {
   return size;
 }
 
-async function screenshot(tab) {
-  const vp = await frameCall(tab.id, 0, { op: 'viewport', hideOverlay: true }).catch(() => null);
+// CSS size of the tab's viewport. A background tab can report 0x0 until Firefox
+// paints it; a scale-1 capture is in CSS pixels, so its size is the viewport's.
+async function viewportSize(tab) {
+  const vp = await frameCall(tab.id, 0, { op: 'viewport' }).catch(() => null);
   let w = (vp && vp.width) || tab.width;
   let h = (vp && vp.height) || tab.height;
-  if (!w || !h) {
-    // A background tab can report a 0x0 viewport until Firefox paints it. A scale-1
-    // capture is in CSS pixels, so its size is the viewport's.
-    ({ width: w, height: h } = await imageSize(await capture(tab, { format: 'jpeg', quality: 10, scale: 1 })));
-  }
-  const scale = Math.min(1, MAX_EDGE / Math.max(w, h), Math.sqrt(MAX_PIXELS / (w * h)));
-  const dataUrl = await capture(tab, { format: 'jpeg', quality: 85, scale });
-  // Report the image's real size, and map clicks by it.
-  const { width: outW, height: outH } = await imageSize(dataUrl);
-  shots.set(tab.id, { scale: outW / w });
-  return {
-    content: [
-      { type: 'image', data: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: 'image/jpeg' },
-      {
-        type: 'text',
-        text: `Screenshot of tab ${tab.id} (${await containerLabel(tab)}), ${outW}x${outH}. Coordinates for clicks are this image's pixels.`,
-      },
-    ],
-  };
+  if (!w || !h) ({ width: w, height: h } = await imageSize(await capture(tab, { format: 'jpeg', quality: 10, scale: 1 })));
+  return { w, h, vp };
 }
 
-async function zoom(tab, region) {
+function keepImage(dataUrl) {
+  const id = `screenshot_${nextImage++}`;
+  images.set(id, { dataUrl, t: Date.now() });
+  while (images.size > 30) images.delete(images.keys().next().value);
+  return id;
+}
+
+async function screenshot(tab, { scale: shown = 1 } = {}) {
+  return withoutOverlay(tab.id, async () => {
+    const { w, h } = await viewportSize(tab);
+    const scale = Math.min(1, MAX_EDGE / Math.max(w, h), Math.sqrt(MAX_PIXELS / (w * h)));
+    const view = Math.min(1, Math.max(0.1, Number(shown) || 1));
+    const dataUrl = await capture(tab, { format: 'jpeg', quality: 85, scale: scale * view });
+    // Report the image's real size, and map clicks by the full-size frame.
+    const img = await imageSize(dataUrl);
+    const outW = view === 1 ? img.width : Math.round(w * scale);
+    const outH = view === 1 ? img.height : Math.round(h * scale);
+    shots.set(tab.id, { scale: outW / w });
+    const imageId = keepImage(dataUrl);
+    const sized = view === 1 ? '' : ` Shown at ${img.width}x${img.height}; coordinates are in the full ${outW}x${outH} frame.`;
+    return {
+      content: [
+        { type: 'image', data: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: 'image/jpeg' },
+        {
+          type: 'text',
+          text: `Screenshot of tab ${tab.id} (${await containerLabel(tab)}), ${outW}x${outH}. Coordinates for clicks are this image's pixels.${sized} imageId: ${imageId}`,
+        },
+      ],
+    };
+  });
+}
+
+async function zoom(tab, region, shown = 1) {
   if (!Array.isArray(region) || region.length !== 4) throw new Error('region must be [x0, y0, x1, y1] in screenshot pixels.');
   const s = (shots.get(tab.id) || {}).scale || 1;
-  const vp = (await frameCall(tab.id, 0, { op: 'viewport', hideOverlay: true }).catch(() => null)) || { scrollX: 0, scrollY: 0 };
+  const vp = (await frameCall(tab.id, 0, { op: 'viewport' }).catch(() => null)) || { scrollX: 0, scrollY: 0 };
   const [x0, y0, x1, y1] = region.map((v) => Number(v) / s);
   const rw = Math.max(1, x1 - x0);
   const rh = Math.max(1, y1 - y0);
-  const outScale = Math.min(4, MAX_EDGE / Math.max(rw, rh));
-  const dataUrl = await capture(tab, {
-    format: 'png',
-    scale: outScale,
-    rect: { x: x0 + vp.scrollX, y: y0 + vp.scrollY, width: rw, height: rh },
-  });
+  const outScale = Math.min(4, MAX_EDGE / Math.max(rw, rh)) * Math.min(1, Math.max(0.1, Number(shown) || 1));
+  const dataUrl = await withoutOverlay(tab.id, () =>
+    capture(tab, {
+      format: 'png',
+      scale: outScale,
+      rect: { x: x0 + vp.scrollX, y: y0 + vp.scrollY, width: rw, height: rh },
+    }),
+  );
   return {
     content: [
       { type: 'image', data: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: 'image/png' },
@@ -442,6 +704,32 @@ const SERIALIZER = `function (v) {
   return typeof out === 'string' ? out : JSON.stringify(out, null, 2);
 }`;
 
+// REPL semantics for javascript_tool, shared by the page world and the isolated world:
+// the value of the last expression comes back, with or without top-level await.
+// Parse checks (Function constructors) never run the code, so it runs exactly once.
+const RUNNER = `async (__src, __ev) => {
+  const AF = Object.getPrototypeOf(async function () {}).constructor;
+  const ok = (body, isAsync) => {
+    try { isAsync ? new AF(body) : new Function(body); return true; }
+    catch (e) { if (e instanceof SyntaxError) return false; throw e; }
+  };
+  if (ok(__src, false)) {
+    try { return await __ev(__src); }
+    catch (e) { if (!(e instanceof SyntaxError && /return/i.test(e.message))) throw e; }
+    return await __ev('(function () {\\n' + __src + '\\n})()');
+  }
+  if (ok('return (\\n' + __src + '\\n);', true)) return await __ev('(async () => (\\n' + __src + '\\n))()');
+  const t = __src.replace(/[\\s;]+$/, '');
+  const cut = Math.max(t.lastIndexOf('\\n'), t.lastIndexOf(';'));
+  const head = t.slice(0, cut + 1);
+  const last = t.slice(cut + 1).trim();
+  const body = head + '\\nreturn (\\n' + last + '\\n);';
+  if (last && !/^(?:const|let|var|if|for|while|do|switch|try|return|throw|class|function|async\\s+function|import|export|break|continue)\\b|^[}]|^\\/[\\/*]/.test(last) && ok(body, true)) {
+    return await __ev('(async () => {\\n' + body + '\\n})()');
+  }
+  return await __ev('(async () => {\\n' + __src + '\\n})()');
+}`;
+
 // Runs code in the content script's isolated world (used when the page's CSP blocks
 // eval). A content script's fetch, XMLHttpRequest and Request have no base URL, so a
 // relative URL such as fetch('/api/x') throws "not a valid URL"; the shadows below
@@ -456,10 +744,9 @@ function isolatedWrapper(code) {
     const XMLHttpRequest = class extends globalThis.XMLHttpRequest {
       open(method, url, ...rest) { return super.open(method, __abs(url), ...rest); }
     };
+    const __run = ${RUNNER};
     try {
-      let v;
-      try { v = eval(__src); }
-      catch (e) { if (!(e instanceof SyntaxError)) throw e; v = eval('(async () => {\\n' + __src + '\\n})()'); }
+      let v = await __run(__src, (s) => eval(s));
       if (v && typeof v.then === 'function') v = await v;
       return { ok: true, value: __ser(v) };
     } catch (e) { return { ok: false, error: String(e && e.message ? e.name + ': ' + e.message : e) }; }
@@ -476,8 +763,114 @@ function evalResult(r) {
 async function openLinkTab(tab, url, client) {
   const t = await browser.tabs.create({ url, cookieStoreId: tab.cookieStoreId, openerTabId: tab.id, index: tab.index + 1 });
   adopt(t, client);
+  await joinGroup(t, client);
   await waitForLoad(t.id, 20000);
   return t.id;
+}
+
+// ---- GIF recording ------------------------------------------------------------------
+
+function recordable(method, p) {
+  if (method === 'navigate') return true;
+  return method === 'computer' && p.action !== 'screenshot' && p.action !== 'zoom';
+}
+
+function actionLabel(method, p, resultText) {
+  const short = (v, n = 32) => {
+    const t = String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+    return t.length > n ? t.slice(0, n - 1) + '…' : t;
+  };
+  if (method === 'navigate') {
+    if (/^(back|forward|reload)$/i.test(p.url)) return `Navigate ${p.url.toLowerCase()}`;
+    try {
+      const u = new URL(normalizeUrl(p.url));
+      return `Go to ${short(u.hostname + u.pathname, 50)}`;
+    } catch {
+      return 'Navigate';
+    }
+  }
+  if (p.action_summary) return short(p.action_summary, 60);
+  const named = (/^(?:Clicked|Double-clicked|Triple-clicked|Right-clicked|Hovered) <[^>]*> "([^"]*)"/.exec(resultText || '') || [])[1];
+  switch (p.action) {
+    case 'left_click':
+      return named ? `Click "${short(named)}"` : 'Click';
+    case 'double_click':
+      return named ? `Double-click "${short(named)}"` : 'Double-click';
+    case 'triple_click':
+      return 'Triple-click';
+    case 'right_click':
+      return 'Right-click';
+    case 'hover':
+      return named ? `Hover "${short(named)}"` : 'Hover';
+    case 'type':
+      return `Type "${short(p.text, 28)}"`;
+    case 'key':
+      return `Press ${short(p.text, 30)}`;
+    case 'scroll':
+      return `Scroll ${p.scroll_direction || 'down'}`;
+    case 'scroll_to':
+      return 'Scroll to element';
+    case 'left_click_drag':
+      return 'Drag';
+    case 'wait':
+      return '';
+    default:
+      return p.action || '';
+  }
+}
+
+async function recordFrame(client, method, p, result) {
+  const rec = recordings.get(client);
+  if (!rec || !rec.on || rec.frames.length >= MAX_FRAMES) return;
+  const tabId = p.tabId ?? sessionTab.get(client);
+  const tab = tabId == null ? null : await browser.tabs.get(tabId).catch(() => null);
+  if (!tab) return;
+  const resultText = typeof result === 'string' ? result : '';
+  try {
+    const frame = await withoutOverlay(tab.id, async () => {
+      const { w } = await viewportSize(tab);
+      const cssScale = Math.min(1, 960 / w);
+      return { dataUrl: await capture(tab, { format: 'jpeg', quality: 80, scale: cssScale }), cssScale };
+    });
+    frame.t = Date.now();
+    frame.label = actionLabel(method, p, resultText);
+    if (method === 'computer') {
+      const at = /at \((-?\d+), (-?\d+)\)/.exec(resultText);
+      const pt = p.coordinate ? toCss(tab.id, p.coordinate) : at ? { x: Number(at[1]), y: Number(at[2]) } : null;
+      if (pt && /click/.test(p.action) && p.action !== 'left_click_drag') frame.click = pt;
+      if (p.action === 'left_click_drag') {
+        const a = toCss(tab.id, p.start_coordinate);
+        const b = toCss(tab.id, p.coordinate);
+        if (a && b) frame.drag = [a, b];
+      }
+    }
+    rec.frames.push(frame);
+  } catch {
+    // A frame we can't capture (a privileged page) is skipped.
+  }
+}
+
+function base64Of(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(fr.error);
+    fr.readAsDataURL(blob);
+  });
+}
+
+async function toPng(dataUrl) {
+  const bmp = await createImageBitmap(await (await fetch(dataUrl)).blob());
+  const c = new OffscreenCanvas(bmp.width, bmp.height);
+  c.getContext('2d').drawImage(bmp, 0, 0);
+  bmp.close();
+  return blobToDataUrl(await c.convertToBlob({ type: 'image/png' }));
 }
 
 // ---- commands ---------------------------------------------------------------
@@ -500,48 +893,51 @@ const COMMANDS = {
     return `Created container "${c.name}" (${c.cookieStoreId}).`;
   },
 
-  async tabs_context({ container }, client) {
+  async session_hello({ label }, client) {
+    session(client).label = uniqueLabel(label, client);
+    return `Session "${groupTitle(client)}".`;
+  },
+
+  async session_name({ name }, client) {
+    if (!name || !String(name).trim()) throw new Error('name is required.');
+    session(client).label = uniqueLabel(name, client);
+    await retitleGroups(client);
+    const tab = sessionTab.get(client);
+    if (tab != null) browser.tabs.sendMessage(tab, { op: 'presence', label: sessionLabel(client) }, { frameId: 0 }).catch(() => {});
+    return `This session's tab group is now named "${groupTitle(client)}".`;
+  },
+
+  async tabs_context({ container, createIfEmpty }, client) {
     const filter = await resolveContainer(container);
     const names = new Map((await containerList()).map((c) => [c.cookieStoreId, c.name]));
-    const tabs = (await browser.tabs.query({})).filter((t) => !filter || t.cookieStoreId === filter);
+    const groupNames = new Map();
+    if (browser.tabGroups) for (const g of await browser.tabGroups.query({}).catch(() => [])) groupNames.set(g.id, g.title || '(unnamed group)');
+    const mineGroups = new Set(session(client).groups.values());
+    let created = '';
+    const cur = sessionTab.get(client);
+    const curTab = cur == null ? null : await browser.tabs.get(cur).catch(() => null);
+    if (createIfEmpty && !curTab) created = (await openTab({}, client)).text + '\n\n';
+    let tabs = (await browser.tabs.query({})).filter((t) => !filter || t.cookieStoreId === filter);
+    tabs = [...tabs.filter((t) => mineGroups.has(t.groupId)), ...tabs.filter((t) => !mineGroups.has(t.groupId))];
     const mine = sessionTab.get(client);
     const lines = tabs.map((t) => {
       const c = names.get(t.cookieStoreId) || (t.cookieStoreId === 'firefox-default' ? 'none' : t.cookieStoreId);
-      const flags = [t.active && 'active', t.id === mine && 'your current tab', t.incognito && 'private'].filter(Boolean);
-      return `tabId=${t.id} window=${t.windowId} container="${c}"${flags.length ? ` [${flags.join(', ')}]` : ''}\n  title: ${t.title}\n  url: ${t.url}`;
+      const g = t.groupId != null && t.groupId !== -1 ? ` group="${groupNames.get(t.groupId) || t.groupId}"` : '';
+      const flags = [
+        t.active && 'active',
+        t.id === mine && 'your current tab',
+        mineGroups.has(t.groupId) && "in this session's group",
+        t.incognito && 'private',
+      ].filter(Boolean);
+      return `tabId=${t.id} window=${t.windowId} container="${c}"${g}${flags.length ? ` [${flags.join(', ')}]` : ''}\n  title: ${t.title}\n  url: ${t.url}`;
     });
-    let out = lines.join('\n') || 'No tabs.';
-    if (mine == null) out += '\n(This session has no current tab yet: tools without tabId use the active tab of the last focused window.)';
+    let out = `${created}This session's tab group: "${groupTitle(client)}".\n${lines.join('\n') || 'No tabs.'}`;
+    if (mine == null) out += '\n(This session has no current tab yet: open one with tabs_create or navigate {newTab: true}, or pass a tabId.)';
     return out;
   },
 
   async tabs_create({ url, container, active = true }, client) {
-    const cookieStoreId = await resolveContainer(container);
-    const opts = { active: active !== false };
-    if (cookieStoreId) opts.cookieStoreId = cookieStoreId;
-    if (url) opts.url = normalizeUrl(url);
-    // The first load starts before the tab id is known, so register its early
-    // console capture now and hand it to the tab once created.
-    const preKey = `new:${Date.now()}:${Math.random()}`;
-    if (opts.url) await registerEarly(preKey, opts.url, cookieStoreId || 'firefox-default', false);
-    const tab = await browser.tabs.create(opts);
-    const pre = earlyCapture.get(preKey);
-    if (pre) {
-      earlyCapture.delete(preKey);
-      clearTimeout(pre.timer);
-      const key = `${tab.id}:0`;
-      if (earlyCapture.has(key)) {
-        if (pre.reg) pre.reg.unregister().catch(() => {});
-      } else {
-        pre.timer = setTimeout(() => dropEarly(key), 30000);
-        earlyCapture.set(key, pre);
-      }
-    }
-    adopt(tab, client);
-    if (url) await waitForLoad(tab.id, 30000);
-    const t = await browser.tabs.get(tab.id).catch(() => tab);
-    const note = url ? await reachNote(t.id) : '';
-    return `Opened tab ${t.id} in ${await containerLabel(t)}: ${t.url}\nTitle: ${t.title}\nIt is now this session's current tab.${note}`;
+    return (await openTab({ url, container, active }, client)).text;
   },
 
   async tabs_select({ tabId }, client) {
@@ -558,11 +954,16 @@ const COMMANDS = {
     return `Closed tab ${tabId}.`;
   },
 
-  async navigate({ url, tabId }, client) {
+  async navigate({ url, tabId, newTab, container }, client) {
     if (!url) throw new Error('url is required.');
-    const tab = await getTab({ tabId }, client);
-    const loaded = waitForLoad(tab.id, 30000);
     const u = String(url).trim();
+    const historyMove = /^(back|forward|reload)$/i.test(u);
+    if (!historyMove && (newTab || (tabId == null && sessionTab.get(client) == null))) {
+      return (await openTab({ url: u, container }, client)).text;
+    }
+    const tab = await getTab({ tabId }, client, { check: false });
+    if (!historyMove) blockCheck(normalizeUrl(u));
+    const loaded = waitForLoad(tab.id, 30000);
     if (/^back$/i.test(u)) await browser.tabs.goBack(tab.id);
     else if (/^forward$/i.test(u)) await browser.tabs.goForward(tab.id);
     else if (/^reload$/i.test(u)) await browser.tabs.reload(tab.id);
@@ -578,9 +979,9 @@ const COMMANDS = {
     let r;
     switch (a) {
       case 'screenshot':
-        return screenshot(tab);
+        return screenshot(tab, { scale: p.scale });
       case 'zoom':
-        return zoom(tab, p.region);
+        return zoom(tab, p.region, p.scale);
       case 'wait': {
         const s = Math.min(Math.max(Number(p.duration ?? 1), 0), 30);
         await sleep(s * 1000);
@@ -671,17 +1072,20 @@ const COMMANDS = {
     if (!query) throw new Error('query is required.');
     const tab = await getTab({ tabId }, client);
     const lines = [];
+    let more = 0;
     for (const f of await allFrames(tab.id)) {
       if (lines.length >= 20) break;
       const r = await frameCall(tab.id, f.frameId, { op: 'find', query, limit: 20 - lines.length }).catch(() => null);
       if (r && r.matches) lines.push(...r.matches.map((m) => (f.frameId ? `${m}  (frame ${f.frameId})` : m)));
+      if (r && r.total > r.matches.length) more += r.total - r.matches.length;
     }
-    return lines.length ? lines.join('\n') : `Nothing matches "${query}".`;
+    if (!lines.length) return `Nothing matches "${query}".`;
+    return lines.join('\n') + (more ? `\n(${more} more matches: use a more specific query, or read_page with ref_id.)` : '');
   },
 
-  async form_input({ ref, value, tabId }, client) {
+  async form_input({ ref, value, tabId, action_summary }, client) {
     if (!ref) throw new Error('ref is required.');
-    const tab = await getTab({ tabId }, client);
+    const tab = await getTab({ tabId, action_summary }, client);
     const r = await pageCall(tab, { op: 'form_input', ref, value }, frameOfRef(ref));
     return r.text;
   },
@@ -697,7 +1101,7 @@ const COMMANDS = {
     const tab = await getTab({ tabId }, client);
     let note = '';
     if (world !== 'isolated') {
-      const r = await frameCall(tab.id, 0, { op: 'eval_page', code, serializer: SERIALIZER });
+      const r = await frameCall(tab.id, 0, { op: 'eval_page', code, serializer: SERIALIZER, runner: RUNNER });
       if (r && !r.blocked) return evalResult(r);
       note = "\n(The page's Content-Security-Policy blocks eval, so this ran in the extension's isolated world: the DOM is visible, page JavaScript variables are not.)";
     }
@@ -709,7 +1113,7 @@ const COMMANDS = {
     }
   },
 
-  async read_console_messages({ limit = 50, onlyErrors, pattern, clear, tabId }, client) {
+  async read_console_messages({ limit = 100, onlyErrors, pattern, clear, tabId }, client) {
     const tab = await getTab({ tabId }, client);
     let entries = [];
     let capturing = true;
@@ -734,7 +1138,7 @@ const COMMANDS = {
     return out;
   },
 
-  async read_network_requests({ limit = 50, urlPattern, requestId, max_chars = 50000, tabId }, client) {
+  async read_network_requests({ limit = 100, urlPattern, requestId, max_chars = 50000, clear, tabId }, client) {
     const tab = await getTab({ tabId }, client);
     const line = (r) => {
       const status = r.status != null ? r.status : r.error ? `ERR ${r.error}` : 'pending';
@@ -766,7 +1170,9 @@ const COMMANDS = {
     let list = network.get(tab.id) || [];
     if (urlPattern) list = list.filter((r) => r.url.includes(urlPattern));
     list = list.slice(-limit);
-    return list.map(line).join('\n') || 'No requests recorded for this tab since Claudezilla started.';
+    const out = list.map(line).join('\n') || 'No requests recorded for this tab since Claudezilla started.';
+    if (clear) network.set(tab.id, []);
+    return out;
   },
 
   async resize_window({ width, height, tabId }, client) {
@@ -783,26 +1189,185 @@ const COMMANDS = {
     const r = await pageCall(tab, { op: 'upload', ref, files }, frameOfRef(ref));
     return r.text;
   },
+
+  async upload_image({ imageId, ref, coordinate, filename = 'image.png', tabId }, client) {
+    const img = images.get(String(imageId || ''));
+    if (!img || Date.now() - img.t > IMAGE_TTL) {
+      throw new Error(`No screenshot "${imageId}" (ids last ${IMAGE_TTL / 60000} minutes). Take a new screenshot and use its imageId.`);
+    }
+    if (!ref === !coordinate) throw new Error('Give either ref (a file input or drop target) or coordinate (a drop point), not both.');
+    const tab = await getTab({ tabId }, client);
+    const png = !/\.jpe?g$/i.test(filename);
+    const dataUrl = png ? await toPng(img.dataUrl) : img.dataUrl;
+    const file = { name: String(filename), type: png ? 'image/png' : 'image/jpeg', data: dataUrl.slice(dataUrl.indexOf(',') + 1) };
+    if (ref) return (await pageCall(tab, { op: 'upload', ref, files: [file] }, frameOfRef(ref))).text;
+    const pt = toCss(tab.id, coordinate);
+    if (!pt) throw new Error('coordinate must be [x, y] in the latest screenshot of this tab.');
+    return (await pageCall(tab, { op: 'drop_files', x: pt.x, y: pt.y, files: [file] })).text;
+  },
+
+  async gif_creator({ action, filename, options }, client) {
+    let rec = recordings.get(client);
+    if (!rec) recordings.set(client, (rec = { on: false, frames: [] }));
+    switch (action) {
+      case 'start_recording':
+        rec.on = true;
+        return `Recording (${rec.frames.length} frame(s) kept so far). Every computer action except screenshot and zoom, and every navigate, adds a frame; use computer wait for a frame of the page as it is (for example first and last).`;
+      case 'stop_recording':
+        rec.on = false;
+        return `Stopped recording with ${rec.frames.length} frame(s). export makes the GIF; clear discards the frames.`;
+      case 'clear':
+        rec.frames = [];
+        return `Discarded the frames${rec.on ? '; still recording' : ''}.`;
+      case 'export': {
+        if (!rec.frames.length) throw new Error('No frames recorded. start_recording, act, then export.');
+        const { bytes, width, height } = await ClaudezillaGif.encode(rec.frames, options || {});
+        const name = filename || `recording-${new Date().toISOString().replace(/[:.]/g, '-')}.gif`;
+        return {
+          content: [{ type: 'text', text: `GIF of ${rec.frames.length} frame(s), ${width}x${height}, ${Math.round(bytes.length / 1024)} KB.` }],
+          file: { name, data: base64Of(bytes), mimeType: 'image/gif' },
+        };
+      }
+      default:
+        throw new Error('action must be start_recording, stop_recording, export or clear.');
+    }
+  },
+
+  async request_user_action({ message, ref, timeout_seconds = 300, bring_to_front = true, tabId }, client) {
+    if (!message || !String(message).trim()) throw new Error('message is required: tell the user what to do.');
+    const tab = await getTab({ tabId }, client, { check: false });
+    const secs = Math.min(1800, Math.max(2, Math.round(Number(timeout_seconds) || 300)));
+    if (bring_to_front !== false) {
+      await browser.tabs.update(tab.id, { active: true }).catch(() => {});
+      await browser.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    }
+    notify('Claude needs your help in Firefox', message, tab.id);
+    const answer = await askUser(
+      tab,
+      {
+        kind: 'handoff',
+        title: `Claude needs your help · ${groupTitle(client)}`,
+        message: String(message),
+        ref,
+        buttons: [
+          { id: 'done', label: 'Done', primary: true },
+          { id: 'cant', label: "I can't do this" },
+        ],
+      },
+      secs * 1000,
+      client,
+      `handoff:${nextBanner}`,
+    );
+    const said =
+      {
+        done: 'The user clicked Done.',
+        cant: 'The user clicked "I can\'t do this".',
+        timeout: `No answer within ${secs} s; the request was withdrawn.`,
+        closed: 'The tab was closed before the user answered.',
+        replaced: 'Another request in this tab replaced this one.',
+        gone: 'The session ended.',
+        stopped: 'The user pressed Stop.',
+      }[answer] || `Answer: ${answer}`;
+    const t = await browser.tabs.get(tab.id).catch(() => null);
+    return said + (t ? `\nThe tab is at ${t.url}\nTitle: ${t.title}` : '');
+  },
+
+  // switch_browser: wait for the user to pick this Firefox from the toolbar popup.
+  async pair_request({ label }, client) {
+    if (pairing.pending) finishPair('replaced');
+    const answer = await new Promise((resolve) => {
+      pairing.pending = { client, label: String(label || ''), resolve, timer: setTimeout(() => finishPair('timeout'), 115000) };
+      badge();
+      notify(
+        'Claude Code wants to use this Firefox',
+        `${label ? `"${label}"` : 'A Claude Code session'} asks to use this Firefox. Click the Claudezilla toolbar button to answer.`,
+      );
+    });
+    if (answer !== 'accept') throw new Error(`Not chosen (${answer}).`);
+    return `The user chose this Firefox (${displayName()}).`;
+  },
 };
 
 // ---- events -------------------------------------------------------------------
 
+function popupState() {
+  return {
+    ...state,
+    port: undefined,
+    version: VERSION,
+    name: displayName(),
+    customName: browserName,
+    sites,
+    pairing: pairing.pending ? { label: pairing.pending.label } : null,
+    sessions: [...sessions.values()].map((x) => x.label || 'Claude'),
+  };
+}
+
+function setPaused(paused, reason) {
+  state.paused = !!paused;
+  state.pauseReason = paused ? reason || 'toolbar' : '';
+  browser.storage.local.set({ paused: state.paused, pauseReason: state.pauseReason });
+  badge();
+}
+
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg.type !== 'string') return undefined;
+  const fromPage = !!sender.tab;
   if (msg.type === 'content:hello') {
+    if (fromPage && sender.frameId === 0) {
+      const b = banners.get(sender.tab.id);
+      if (b) setTimeout(() => sendBanner(sender.tab.id, b), 50);
+    }
     return Promise.resolve({ capture: !!(sender.tab && agentTabs.has(sender.tab.id)) });
   }
-  if (msg.type === 'popup:get') {
-    return Promise.resolve({ ...state, port: undefined, sessions: sessionTab.size, version: VERSION });
+  if (msg.type === 'presence:stop' && fromPage) {
+    setPaused(true, 'stop');
+    for (const tabId of [...banners.keys()]) finishBanner(tabId, 'stopped');
+    return Promise.resolve({ ok: true });
   }
+  if (msg.type === 'banner:answer' && fromPage) {
+    const b = banners.get(sender.tab.id);
+    if (b && b.id === msg.id) finishBanner(sender.tab.id, String(msg.button));
+    return Promise.resolve({ ok: true });
+  }
+  // The rest come from the toolbar popup only.
+  if (fromPage || !msg.type.startsWith('popup:')) return undefined;
+  if (msg.type === 'popup:get') return Promise.resolve(popupState());
   if (msg.type === 'popup:pause') {
-    state.paused = !!msg.paused;
-    browser.storage.local.set({ paused: state.paused });
-    badge();
-    return Promise.resolve({ ...state, port: undefined, sessions: sessionTab.size, version: VERSION });
+    setPaused(msg.paused, 'toolbar');
+    return Promise.resolve(popupState());
+  }
+  if (msg.type === 'popup:pair') {
+    finishPair(msg.accept ? 'accept' : 'declined');
+    return Promise.resolve(popupState());
+  }
+  if (msg.type === 'popup:sites') {
+    const list = (v) => [...new Set(String(v || '').split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))];
+    sites.mode = msg.mode === 'ask' ? 'ask' : 'act';
+    sites.blocked = list(msg.blocked);
+    sites.allowed = list(msg.allowed);
+    browser.storage.local.set({ sites });
+    return Promise.resolve(popupState());
+  }
+  if (msg.type === 'popup:name') {
+    browserName = String(msg.name || '').trim().slice(0, 60);
+    browser.storage.local.set({ browserName });
+    if (state.port) state.port.postMessage({ type: 'rename', name: displayName() });
+    return Promise.resolve(popupState());
   }
   return undefined;
 });
+
+if (browser.notifications) {
+  browser.notifications.onClicked.addListener(async (id) => {
+    const m = /^claudezilla-(\d+)-/.exec(id);
+    if (!m) return;
+    const tab = await browser.tabs.get(Number(m[1])).catch(() => null);
+    if (!tab) return;
+    await browser.tabs.update(tab.id, { active: true }).catch(() => {});
+    await browser.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  });
+}
 
 // Console capture from the first script on, in tabs a session uses. A content
 // script can't ask the background page anything synchronously, so while such a tab
@@ -869,6 +1434,7 @@ browser.tabs.onRemoved.addListener((id) => {
   network.delete(id);
   shots.delete(id);
   agentTabs.delete(id);
+  finishBanner(id, 'closed');
   for (const [c, t] of sessionTab) if (t === id) sessionTab.delete(c);
 });
 
@@ -951,8 +1517,16 @@ browser.webRequest.onErrorOccurred.addListener((d) => {
   requests.delete(d.requestId);
 }, ALL);
 
-browser.storage.local.get('paused').then((v) => {
+browser.storage.local.get(['paused', 'pauseReason', 'sites', 'browserName']).then((v) => {
   state.paused = !!v.paused;
+  state.pauseReason = v.pauseReason || (v.paused ? 'toolbar' : '');
+  if (v.sites) {
+    sites.mode = v.sites.mode === 'ask' ? 'ask' : 'act';
+    sites.blocked = Array.isArray(v.sites.blocked) ? v.sites.blocked : [];
+    sites.allowed = Array.isArray(v.sites.allowed) ? v.sites.allowed : [];
+  }
+  browserName = v.browserName || '';
+  if (state.port && browserName) state.port.postMessage({ type: 'rename', name: displayName() });
   badge();
 });
 connect();

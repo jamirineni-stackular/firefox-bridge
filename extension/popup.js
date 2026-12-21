@@ -1,6 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
+let filled = false;
 
 function render(s) {
   let color = '#b91c1c';
@@ -9,7 +10,7 @@ function render(s) {
   if (s.conn === 'connected') {
     color = '#15803d';
     status = s.clients ? `${s.clients} Claude Code session${s.clients === 1 ? '' : 's'} connected` : 'Ready, no Claude Code session connected';
-    detail = '';
+    detail = s.sessions && s.sessions.length ? `Tab groups: ${s.sessions.map((l) => (l === 'Claude' ? 'Claude' : `Claude · ${l}`)).join(', ')}` : '';
   } else if (s.conn === 'busy') {
     color = '#b45309';
     status = 'Waiting';
@@ -21,7 +22,7 @@ function render(s) {
   }
   if (s.paused) {
     color = '#b45309';
-    status = 'Paused: Claude Code requests are refused';
+    status = s.pauseReason === 'stop' ? 'Stopped from a page: Claude Code requests are refused' : 'Paused: Claude Code requests are refused';
   }
   $('dot').style.background = color;
   $('status').textContent = status;
@@ -30,12 +31,39 @@ function render(s) {
   btn.textContent = s.paused ? "Resume Claude's control" : "Pause Claude's control";
   btn.classList.toggle('paused', !!s.paused);
   btn.dataset.paused = s.paused ? '1' : '';
-  $('foot').textContent = `v${s.version}`;
+  $('pair').classList.toggle('hidden', !s.pairing);
+  if (s.pairing) {
+    $('pairText').textContent = `${s.pairing.label ? `"${s.pairing.label}"` : 'A Claude Code session'} asks to use this Firefox (${s.name}).`;
+  }
+  $('foot').textContent = `v${s.version} · ${s.name}`;
+  if (!filled) {
+    filled = true;
+    $('name').value = s.customName || '';
+    $('name').placeholder = s.name;
+    (s.sites.mode === 'ask' ? $('modeAsk') : $('modeAct')).checked = true;
+    $('blocked').value = (s.sites.blocked || []).join('\n');
+    $('allowed').value = (s.sites.allowed || []).join('\n');
+  }
 }
 
 $('pause').addEventListener('click', async () => {
   const paused = !$('pause').dataset.paused;
   render(await browser.runtime.sendMessage({ type: 'popup:pause', paused }));
+});
+
+$('pairYes').addEventListener('click', async () => render(await browser.runtime.sendMessage({ type: 'popup:pair', accept: true })));
+$('pairNo').addEventListener('click', async () => render(await browser.runtime.sendMessage({ type: 'popup:pair', accept: false })));
+
+$('save').addEventListener('click', async () => {
+  await browser.runtime.sendMessage({
+    type: 'popup:sites',
+    mode: $('modeAsk').checked ? 'ask' : 'act',
+    blocked: $('blocked').value,
+    allowed: $('allowed').value,
+  });
+  render(await browser.runtime.sendMessage({ type: 'popup:name', name: $('name').value }));
+  $('saved').classList.remove('hidden');
+  setTimeout(() => $('saved').classList.add('hidden'), 1500);
 });
 
 const refresh = async () => render(await browser.runtime.sendMessage({ type: 'popup:get' }));

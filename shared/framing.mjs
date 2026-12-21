@@ -2,12 +2,13 @@
 //
 //   Firefox extension <-> native host : native messaging (4-byte little-endian length + UTF-8 JSON)
 //   native host <-> MCP servers       : newline-delimited JSON over a local pipe / Unix socket
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const HOST_NAME = 'fox_bridge';
 export const EXTENSION_ID = '{b62aff94-27ff-48e1-a0ef-935b3936d853}';
-export const VERSION = '0.1.1';
+export const VERSION = '0.2.0';
 
 // Firefox refuses host-to-extension messages over 1 MB, so bigger ones go in pieces.
 const MAX_TO_EXTENSION = 900 * 1024;
@@ -28,6 +29,44 @@ export function pipePath() {
   return process.platform === 'win32'
     ? `\\\\.\\pipe\\fox-bridge-${user}`
     : path.join(os.tmpdir(), `fox-bridge-${user}.sock`);
+}
+
+/** A second Firefox (another profile or instance) listens on its own pipe. */
+export function altPipePath(pid) {
+  const base = pipePath();
+  return process.platform === 'win32' ? `${base}-${pid}` : base.replace(/\.sock$/, `-${pid}.sock`);
+}
+
+/** Where each running native host records itself, so MCP servers can list browsers. */
+export function registryDir() {
+  return path.join(os.homedir(), '.claudezilla', 'browsers');
+}
+
+export function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+/** Running Firefox instances with Claudezilla, newest first. */
+export function listBrowsers() {
+  let names = [];
+  try {
+    names = fs.readdirSync(registryDir()).filter((n) => n.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const n of names) {
+    try {
+      const b = JSON.parse(fs.readFileSync(path.join(registryDir(), n), 'utf8'));
+      if (b && b.pid && b.pipe && pidAlive(b.pid)) out.push(b);
+    } catch {}
+  }
+  return out.sort((a, b) => (b.started || 0) - (a.started || 0));
 }
 
 /**

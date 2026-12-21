@@ -3,8 +3,9 @@
 Lets Claude Code drive Firefox the way Claude in Chrome drives Chrome, with
 **Multi-Account Containers** built in: Claude can list your containers, open a tab in
 a given container (so it works signed in as that container's account), and see which
-container every tab is in. Several Claude Code sessions can share one Firefox, each
-with its own current tab.
+container every tab is in. Several Claude Code sessions can share one Firefox, each in
+its own named tab group, and you see where Claude is acting: its cursor, a glow around
+the tab and a Stop button.
 
 No dependencies and no build step: plain JavaScript and Node 20+. Not affiliated
 with Anthropic or Mozilla.
@@ -18,27 +19,103 @@ Claude Code ──stdio MCP──> mcp/server.mjs ──local pipe──> host/n
 
 - Firefox starts the native host when the extension loads; the host listens on
   `\\.\pipe\fox-bridge-<user>` (a Unix socket on macOS and Linux) and exits with Firefox.
-- Each Claude Code session runs its own MCP server, which connects to that pipe.
-- The extension runs each command: tabs, containers and screenshots in the
-  background page; reading the page and simulating input in a content script in every frame.
+  A second Firefox (another profile) listens on a pipe of its own. Each host records
+  itself in `~/.claudezilla/browsers`, which is how sessions list and pick browsers.
+- Each Claude Code session runs its own MCP server, which connects to that pipe. It
+  names the session after its project folder (or `CLAUDEZILLA_SESSION_NAME`).
+- The extension runs each command: tabs, containers, screenshots and GIFs in the
+  background page; reading the page, simulating input and the in-page indicator in a
+  content script in every frame.
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
 | `containers_list`, `containers_create` | List or add containers |
-| `tabs_context` | Tabs with id, window, container, title, URL; marks the session's current tab |
-| `tabs_create {url, container}` | New tab in a container (name or cookieStoreId) |
-| `tabs_select`, `tabs_close`, `navigate` | Switch, close, load a URL or go back / forward / reload |
-| `computer` | screenshot, click (left, right, double, triple), hover, type, key, scroll, scroll_to, drag, zoom, wait |
-| `read_page`, `find` | Accessibility-style tree with refs (`ref_N`, `f<frame>_ref_N` in iframes) |
+| `tabs_context {createIfEmpty}` | Tabs with id, window, container, tab group, title, URL; this session's group first |
+| `tabs_create {url, container}` | New tab in the session's tab group, in a container (name or cookieStoreId) |
+| `tabs_select`, `tabs_close` | Switch to or close a tab |
+| `navigate {url, newTab, container}` | Load a URL, back / forward / reload, or open it in a new tab of the group |
+| `computer` | screenshot, click (left, right, double, triple), hover, type, key, scroll, scroll_to, drag, zoom, wait; `scale` and `save_to_disk` for images; `action_summary` is shown to you in the page |
+| `read_page`, `find` | Accessibility-style tree with refs (`ref_N`, `f<frame>_ref_N` in iframes); `find` takes plain descriptions such as "login button" |
 | `form_input` | Set inputs, selects, checkboxes, contenteditable by ref (works with React) |
-| `get_page_text`, `javascript_tool` | Page text; run JavaScript in the page |
-| `read_console_messages`, `read_network_requests` | Console output and errors; request log |
+| `get_page_text`, `javascript_tool` | Page text; run JavaScript in the page (REPL: top-level await, last value returned) |
+| `read_console_messages`, `read_network_requests` | Console output and errors; request log with request and response bodies by `requestId` |
 | `resize_window`, `file_upload` | Window size; attach local files to a file input |
+| `upload_image` | Put a screenshot into a file input (`ref`) or drop it on a page (`coordinate`) |
+| `gif_creator` | Record actions and export an animated GIF with click circles, labels and a progress bar |
+| `request_user_action` | Ask you to do a step (sign in, CAPTCHA, payment) and wait for Done |
+| `session_name` | Rename the session's tab group ("Claude · <name>") |
+| `browser_batch` | Several tool calls in one round trip, stopping at the first error |
+| `list_connected_browsers`, `select_browser`, `switch_browser` | Pick which Firefox (profile) a session uses |
 
 Tools take an optional `tabId`; without one they use the session's current tab (the
-last tab it created, selected or used). Screenshot pixels are the click coordinates.
+last tab it opened, selected or used). A session that has no tab yet must open one: no
+tool falls back to your own active tab. Screenshot pixels are the click coordinates.
+
+## What you see in Firefox
+
+- **Claude's cursor**, an orange arrow labelled "Claude", glides to each click, hover,
+  drag or scroll point; clicks ripple and drags leave an arrow. Typing and form fills
+  outline the field.
+- **A glow around the tab and a bar at the bottom** ("Claude is working · <session>",
+  or what the action does) while a session works, with a **Stop Claude** button.
+  Stop pauses Claudezilla: every session gets "the user pressed Stop" until you resume
+  it from the toolbar button. Only real clicks count; a page can't press it.
+- **Named tab groups**: each session's tabs go into its own coloured group,
+  "Claude · <project folder>" (renamed with `session_name`).
+- **Requests to you** (`request_user_action`, and site permission prompts) appear as a
+  card at the top of the tab with buttons, survive page loads, bring the tab to the
+  front and raise a desktop notification.
+- None of this shows in Claude's screenshots or GIFs.
+
+The toolbar button shows the state (green: connected; the number is how many Claude
+Code sessions are connected), a **Pause** switch, and **Settings**:
+
+- **Where Claude may act**: on any site without asking (the default), or ask in the
+  page before acting on a site you haven't allowed.
+- **Blocked sites**: Claude never acts on these (a site covers its subdomains).
+- **Name of this browser**, shown to Claude when several are connected.
+- A request from `switch_browser` shows here as "Use this Firefox".
+
+## Signing in and password managers
+
+Claude never types passwords, and Claudezilla never shows them: `read_page` reports a
+filled password field as `value=(hidden)`, and marks fields Firefox autofilled as
+`autofilled`. Extensions can't read Firefox's saved passwords or trigger another
+add-on's autofill, so sign-ins work like this:
+
+1. If Firefox (or your password manager's "autofill on page load") fills the form when
+   Claude opens the page, Claude sees the filled fields and just submits.
+2. Otherwise Claude calls `request_user_action`: a card asks you to sign in; you fill it
+   with your password manager and click **Done**, and Claude carries on.
+
+Firefox autofills on load only when it has exactly one saved login for the site. For
+several accounts on one site (one per container), the container's own sign-in usually
+persists; choose "stay signed in" where offered.
+
+## Claude in Chrome feature inventory
+
+| Claude in Chrome | Claudezilla |
+| --- | --- |
+| `tabs_context_mcp {createIfEmpty}` (the session's tab group) | `tabs_context {createIfEmpty}`: all tabs, this session's group first |
+| `tabs_create_mcp`, `tabs_close_mcp` | `tabs_create` (plus `url`, `container`), `tabs_close`, `tabs_select` |
+| `navigate {url, tabId, newTab, force}` | `navigate {url, tabId, newTab, container}`; `force` (discard "Leave site?") not supported |
+| `computer`: 13 actions, `modifiers`, `repeat`, `scale`, `save_to_disk`, `action_summary` | Same |
+| `read_page {filter, depth, ref_id, max_chars}`, `find` (natural language) | Same; `find` matches plain descriptions by rules, not a model |
+| `form_input`, `get_page_text`, `javascript_tool` (REPL) | Same |
+| `read_console_messages`, `read_network_requests` (`clear`, `urlPattern`, `limit`) | Same, plus `requestId` for request and response bodies |
+| `resize_window`, `file_upload`, `upload_image` (ref or drop coordinate) | Same |
+| `gif_creator` (record, export with overlays) | Same; export writes the file to disk and returns its path |
+| `browser_batch` | Same |
+| `list_connected_browsers`, `select_browser`, `switch_browser` | Same, for Firefox profiles on this computer |
+| Named, coloured tab group per session | Same (Firefox 139+ tab groups) |
+| Claude's cursor, working glow, Stop button | Same |
+| Site permissions (ask / allow / blocked sites) | Toolbar Settings: act everywhere or ask per site, blocked list |
+| Takes over for the user (sign-in, CAPTCHA) | `request_user_action` card with Done |
+| Password manager | Firefox or manager autofill on page load; otherwise the user fills it via `request_user_action` |
+| Containers | Only here: `containers_list`, `containers_create`, `container` on tabs |
+| Side-panel chat, shortcuts, scheduled tasks | Not in the browser: Claude Code is the chat, and scheduling is Claude Code's |
 
 ## Set up
 
@@ -88,10 +165,6 @@ last tab it created, selected or used). Screenshot pixels are the click coordina
    Claude Code, so it declares `websiteContent` and `browsingActivity`. Firefox lists both
    when you install it, and it needs Firefox 140 or later.
 
-The toolbar button shows the state (green: connected; the number is how many Claude
-Code sessions are connected) and has a **Pause** switch that refuses every request.
-An orange border flashes on a page while Claude acts on it.
-
 ### From a session without the tools
 
 A Claude Code session that started before `claude mcp add` has no `mcp__firefox__*` tools.
@@ -113,13 +186,15 @@ a tab. Images are saved to `--out` (default `<temp>\claudezilla`) and their path
 ```powershell
 node scripts/dev-firefox.mjs --profile <throwaway dir>   # start a test Firefox with the extension
 node scripts/dev-firefox.mjs --reload                    # reload it after editing extension/
-node scripts/smoke.mjs                                   # 58 end-to-end checks against that Firefox
+node scripts/smoke.mjs                                   # 74 end-to-end checks against that Firefox
 ```
 
 `smoke.mjs` serves local fixture pages, creates two containers (`Fox Test A`, `Fox Test B`)
 and checks cookie isolation between them, refs, clicks (also in same- and cross-origin
 iframes), typing, keys, forms, upload, scrolling, zoom, console, network, JavaScript,
-new-tab links and navigation.
+new-tab links, navigation, tab groups, the in-page indicator, `upload_image` (input and
+drop), GIF export, `browser_batch` and `request_user_action`. The Stop button, the
+site-permission card and "Use this Firefox" need real clicks, so they aren't covered.
 
 The test Firefox and `smoke.mjs` use their own pipe (`fox-bridge-test-<user>`), so the
 checks never reach Claudezilla in your everyday Firefox, which owns the normal pipe.
@@ -134,8 +209,8 @@ Start the test Firefox with `dev-firefox.mjs` before running them.
 - Clipboard shortcuts (ctrl+c / x / v) aren't simulated; use `type`.
 - Console capture wraps the page's `console` only in tabs a Claude session uses (it
   changes the source location DevTools shows for those messages).
-- One Firefox instance serves the pipe at a time; a second waits and takes over when
-  the first closes.
+- Sessions use the first Firefox that runs Claudezilla unless they pick another
+  (`select_browser`, `switch_browser`).
 - Firefox blocks extensions on `about:` pages, addons.mozilla.org and some built-in pages.
   It also shows some http(s) responses in its own viewers (JSON, PDF, bare images and
   media) that extensions can't read; `tabs_create` and `navigate` add a note when that

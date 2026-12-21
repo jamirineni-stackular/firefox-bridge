@@ -241,7 +241,7 @@ function touch(tab, client, summary) {
 
 // Screenshots and GIF frames are taken without Claudezilla's own overlay.
 async function withoutOverlay(tabId, fn) {
-  await browser.tabs.sendMessage(tabId, { op: 'presence_hide' }).catch(() => {});
+  await Promise.race([browser.tabs.sendMessage(tabId, { op: 'presence_hide' }).catch(() => {}), sleep(500)]);
   await sleep(30);
   try {
     return await fn();
@@ -579,14 +579,33 @@ function toCss(tabId, coord) {
   return { x: coord[0] / s, y: coord[1] / s };
 }
 
+// captureTab can fail on a tab Firefox hasn't painted or is busy re-laying out
+// ("An unexpected error occurred"): retry, then bring the tab to the front once.
 async function capture(tab, opts) {
   try {
     return await browser.tabs.captureTab(tab.id, opts);
-  } catch (e) {
-    if (tab.active) throw e;
-    await browser.tabs.update(tab.id, { active: true });
-    await sleep(300);
-    return browser.tabs.captureTab(tab.id, opts);
+  } catch (first) {
+    let err = first;
+    await sleep(250);
+    try {
+      return await browser.tabs.captureTab(tab.id, opts);
+    } catch (e) {
+      err = e;
+    }
+    const t = await browser.tabs.get(tab.id).catch(() => tab);
+    if (!t.active) {
+      await browser.tabs.update(tab.id, { active: true }).catch(() => {});
+      await sleep(400);
+      try {
+        return await browser.tabs.captureTab(tab.id, opts);
+      } catch (e) {
+        err = e;
+      }
+    }
+    throw new Error(
+      `Firefox could not capture tab ${tab.id} (${err && err.message}). read_page, find and get_page_text still work; ` +
+        'if this repeats, reload the tab (navigate "reload") and try again.',
+    );
   }
 }
 
@@ -600,7 +619,7 @@ async function imageSize(dataUrl) {
 // CSS size of the tab's viewport. A background tab can report 0x0 until Firefox
 // paints it; a scale-1 capture is in CSS pixels, so its size is the viewport's.
 async function viewportSize(tab) {
-  const vp = await frameCall(tab.id, 0, { op: 'viewport' }).catch(() => null);
+  const vp = await Promise.race([frameCall(tab.id, 0, { op: 'viewport' }).catch(() => null), sleep(3000).then(() => null)]);
   let w = (vp && vp.width) || tab.width;
   let h = (vp && vp.height) || tab.height;
   if (!w || !h) ({ width: w, height: h } = await imageSize(await capture(tab, { format: 'jpeg', quality: 10, scale: 1 })));

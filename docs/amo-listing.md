@@ -34,6 +34,7 @@ containers and sign-ins, the way Claude in Chrome works in Chrome.
 **What you see**
 - Claude's cursor moves to each click, and a glow and a bar mark the tab it works in, with
   a Stop Claude button.
+- A flashing dot on the tab's icon shows which tab Claude is working in.
 - Each Claude Code session's tabs go into their own named tab group.
 
 **You stay in control**

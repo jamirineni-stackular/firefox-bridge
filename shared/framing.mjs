@@ -8,7 +8,7 @@ import path from 'node:path';
 
 export const HOST_NAME = 'fox_bridge';
 export const EXTENSION_ID = '{b62aff94-27ff-48e1-a0ef-935b3936d853}';
-export const VERSION = '0.4.0';
+export const VERSION = '0.4.1';
 
 // Firefox refuses host-to-extension messages over 1 MB, so bigger ones go in pieces.
 const MAX_TO_EXTENSION = 900 * 1024;

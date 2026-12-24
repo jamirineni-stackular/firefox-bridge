@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Fox Bridge for Claude Code",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Lets Claude Code sessions on this computer read and operate Firefox tabs, including tabs in containers, with a visible cursor, named tab groups and site permissions.",
   "browser_specific_settings": {
     "gecko": {

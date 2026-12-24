@@ -561,6 +561,79 @@
     }, 500);
   }
 
+  // ---- the flashing dot on the tab ------------------------------------------------
+  // Shows in Firefox's tab strip which tab Claude is working in. The background page
+  // sends two versions of the tab's icon, with and without the dot, and swapping them
+  // makes it flash (Firefox shows an animated icon as a still). Where the site's policy
+  // refuses our icons, a dot in front of the title flashes instead.
+  const DOT_MARK = /^[●○] /;
+  const dot = { link: null, frames: null, restore: '', pageIcon: '', timer: 0, drop: 0, on: false, title: null, shown: '' };
+  const steady = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function pageIconHref() {
+    const links = [...document.querySelectorAll('link[rel~="icon" i]')].filter((l) => l !== dot.link);
+    return links.length ? links[links.length - 1].href : '';
+  }
+
+  function dotTick() {
+    dot.on = steady() || !dot.on;
+    if (dot.frames) dot.link.href = dot.frames[dot.on ? 0 : 1];
+    if (dot.title != null) {
+      if (document.title !== dot.shown) dot.title = document.title.replace(DOT_MARK, ''); // the page changed it
+      document.title = dot.shown = `${dot.on ? '●' : '○'} ${dot.title}`;
+    }
+  }
+
+  function dotStart({ frames, restore, inTitle }) {
+    if (!TOP || !document.head) return;
+    clearTimeout(dot.drop);
+    clearInterval(dot.timer);
+    if (inTitle) {
+      if (dot.link) dot.link.remove();
+      dot.link = dot.frames = null;
+      if (dot.title == null) dot.title = document.title;
+      dot.shown = document.title;
+    } else {
+      if (!dot.link || !dot.link.isConnected) {
+        dot.link = document.createElement('link');
+        dot.link.rel = 'icon';
+        dot.link.type = 'image/png';
+        dot.link.setAttribute('data-fox-bridge', '');
+        dot.pageIcon = pageIconHref();
+        dot.frames = frames;
+        dot.link.href = frames[0];
+        document.head.append(dot.link);
+      }
+      dot.frames = frames;
+      dot.restore = restore;
+    }
+    dot.on = false;
+    dotTick();
+    dot.timer = setInterval(dotTick, 700);
+  }
+
+  function dotStop(now) {
+    clearInterval(dot.timer);
+    clearTimeout(dot.drop);
+    if (dot.title != null) {
+      if (document.title === dot.shown) document.title = dot.title;
+      dot.title = null;
+    }
+    if (!dot.link) return;
+    const link = dot.link;
+    dot.frames = null;
+    // Give the tab the site's icon back: the one it had, or a newer one the page set.
+    const current = pageIconHref();
+    link.href = current && current !== dot.pageIcon ? current : dot.restore;
+    const drop = () => {
+      link.remove();
+      if (dot.link === link) dot.link = null;
+    };
+    if (now) drop();
+    else dot.drop = setTimeout(drop, 1500); // Firefox reads the link a moment later
+  }
+  window.addEventListener('pagehide', () => dotStop(true));
+
   // Screenshots and GIF frames show the page without the overlay.
   function setHidden(h) {
     presence.hidden = !!h;
@@ -1457,7 +1530,7 @@
     if (root !== document.body && t.length < 200 && document.body) t = document.body.innerText;
     t = t.replace(/\n{3,}/g, '\n\n').trim();
     const more = t.length > maxChars ? '\n… (truncated)' : '';
-    return { text: `${document.title}\n${location.href}\n\n${t.slice(0, maxChars)}${more}` };
+    return { text: `${dot.title ?? document.title}\n${location.href}\n\n${t.slice(0, maxChars)}${more}` };
   }
 
   function evalPage({ code, serializer, runner }) {
@@ -1598,6 +1671,12 @@
         return { width: innerWidth, height: innerHeight, scrollX, scrollY, dpr: devicePixelRatio };
       case 'presence':
         showActive(msg.label, msg.summary);
+        return { ok: true };
+      case 'dot_on':
+        dotStart(msg);
+        return { ok: true };
+      case 'dot_off':
+        dotStop();
         return { ok: true };
       case 'presence_hide':
         setHidden(true);

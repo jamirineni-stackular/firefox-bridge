@@ -88,6 +88,11 @@ tool falls back to your own active tab. Screenshot pixels are the click coordina
   or what the action does) while a session works, with a **Stop Claude** button.
   Stop pauses Fox Bridge: every session gets "the user pressed Stop" until you resume
   it from the toolbar button. Only real clicks count; a page can't press it.
+- **A flashing dot on the tab** Claude is working in, on top of the site's own icon, so
+  you can find it in the tab strip. Each session has one: it moves when Claude moves to
+  another tab, keeps flashing while Claude thinks between steps, and goes out 30 seconds
+  after the last action. On sites whose policy refuses the icon it flashes in front of
+  the tab's title instead. With reduced motion turned on, it stays lit.
 - **Named tab groups**: each session's tabs go into its own coloured group named after
   the Claude Code session that opened them, e.g. "Claude · Firefox extension for Claude".
   Claude can rename it with `session_name`.
@@ -140,7 +145,7 @@ persists; choose "stay signed in" where offered.
 | `browser_batch` | Same |
 | `list_connected_browsers`, `select_browser`, `switch_browser` | Same, for Firefox profiles on this computer |
 | Named, coloured tab group per session | Same (Firefox 139+ tab groups) |
-| Claude's cursor, working glow, Stop button | Same |
+| Claude's cursor, working glow, Stop button | Same, plus a flashing dot on the tab |
 | Site permissions (ask / allow / blocked sites) | Toolbar Settings: act everywhere or ask per site, blocked list |
 | Takes over for the user (sign-in, CAPTCHA) | `request_user_action` card with Done |
 | Password manager | Firefox or manager autofill on page load; otherwise the user fills it via `request_user_action` |
@@ -190,13 +195,13 @@ a tab. Images are saved to `--out` (default `<temp>\fox-bridge`) and their paths
 ```powershell
 node scripts/dev-firefox.mjs --profile <throwaway dir>   # start a test Firefox with the extension
 node scripts/dev-firefox.mjs --reload                    # reload it after editing extension/
-node scripts/smoke.mjs                                   # 74 end-to-end checks against that Firefox
+node scripts/smoke.mjs                                   # 77 end-to-end checks against that Firefox
 ```
 
 `smoke.mjs` serves local fixture pages, creates two containers (`Fox Test A`, `Fox Test B`)
 and checks cookie isolation between them, refs, clicks (also in same- and cross-origin
 iframes), typing, keys, forms, upload, scrolling, zoom, console, network, JavaScript,
-new-tab links, navigation, tab groups, the in-page indicator, `upload_image` (input and
+new-tab links, navigation, tab groups, the in-page indicator, the flashing dot, `upload_image` (input and
 drop), GIF export, `browser_batch` and `request_user_action`. The Stop button, the
 site-permission card and "Use this Firefox" need real clicks, so they aren't covered.
 

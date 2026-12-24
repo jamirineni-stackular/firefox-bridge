@@ -79,6 +79,7 @@ const main = await listen((req, res) => {
   if (req.url === '/data.json') return send(JSON.stringify({ hello: 'json' }), { 'content-type': 'application/json' });
   if (req.url === '/frame.html') return send(FRAME);
   if (req.url === '/page2.html') return send(PAGE2);
+  if (req.url === '/strict.html') return send('<!doctype html><html><head><title>Strict icons</title></head><body>strict</body></html>', { 'content-security-policy': "default-src 'self'" });
   if (req.url === '/csp.html') return send(CSP, { 'content-security-policy': "script-src 'self'" });
   return send(page(crossPort));
 });
@@ -372,6 +373,30 @@ r = await call('javascript_tool', {
   text: "const o = document.querySelector('fox-bridge-overlay').openOrClosedShadowRoot; [o.querySelector('.glow').className, o.querySelector('.pill').className, o.querySelector('.cursor').className, o.querySelector('.txt').textContent].join(' | ')",
 });
 check("the tab shows Claude's glow, Stop bar and cursor while a session works", /glow on \| pill on \| cursor (glide )?on( glide)? \| Claude is working · smoke run/.test(r.text), r.text);
+
+// The flashing dot: two icons take turns in the tab the session works in.
+const pause = (ms) => new Promise((res) => setTimeout(res, ms));
+const dotIcons = "const seen = new Set(); for (let i = 0; i < 9; i++) { const l = document.querySelector('link[data-fox-bridge]'); if (l) seen.add(l.href); await new Promise((ok) => setTimeout(ok, 300)); } return seen.size;";
+r = await call('javascript_tool', { world: 'isolated', text: dotIcons });
+check("a dot flashes on the working tab's icon", r.text.trim() === '2', r.text);
+r = await call('navigate', { url: `${BASE}/strict.html`, newTab: true, container: 'Fox Test A' });
+const strictTab = Number((/Opened tab (\d+)/.exec(r.text) || [])[1]);
+await pause(4500);
+const strictTitle = (await js('document.title')).split('\n')[0];
+r = await call('get_page_text', {});
+check('where a site refuses icons, the dot flashes in the title', /^[●○] Strict icons$/.test(strictTitle) && /^Strict icons\n/.test(r.text), `${strictTitle} / ${r.text}`);
+await call('tabs_close', { tabId: strictTab });
+// Looking at a tab puts the dot there, so a watcher left in the page notes its removal.
+const watch = "globalThis.dotGone = false; new MutationObserver((ms) => { for (const m of ms) for (const n of m.removedNodes) if (n.matches && n.matches('link[data-fox-bridge]')) globalThis.dotGone = true; }).observe(document.head, { childList: true }); return document.querySelectorAll('link[data-fox-bridge]').length + ' ' + globalThis.dotGone;";
+await call('tabs_select', { tabId: tabA });
+await pause(1500);
+r = await call('javascript_tool', { world: 'isolated', text: watch });
+const dotBefore = r.text.trim();
+await call('tabs_select', { tabId: tabB });
+await pause(3000);
+r = await call('javascript_tool', { tabId: tabA, world: 'isolated', text: 'globalThis.dotGone' });
+check('the dot leaves a tab when the session moves to another', dotBefore === '1 false' && r.text.trim() === 'true', `${dotBefore} -> ${r.text}`);
+await call('tabs_select', { tabId: tabA });
 
 r = await call('computer', { action: 'screenshot', scale: 0.5, save_to_disk: true });
 const savedShot = ((/Saved to (.+)$/m.exec(r.text) || [])[1] || '').trim();

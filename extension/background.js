@@ -99,6 +99,7 @@ function onHostMessage(msg) {
   if (msg.type === 'client_gone') {
     sessionTab.delete(msg.client);
     sessions.delete(msg.client);
+    stopWorking(msg.client);
     recordings.delete(msg.client);
     for (const [tabId, b] of banners) if (b.client === msg.client) finishBanner(tabId, 'gone');
     if (pairing.pending && pairing.pending.client === msg.client) finishPair('gone');
@@ -109,6 +110,7 @@ function onHostMessage(msg) {
 
 async function runCommand(msg) {
   let reply;
+  running.set(msg.client, (running.get(msg.client) || 0) + 1);
   try {
     if (state.paused && msg.method !== 'session_hello') {
       throw new Error(
@@ -126,6 +128,9 @@ async function runCommand(msg) {
     reply = { id: msg.id, result: typeof result === 'string' ? text(result) : result };
   } catch (e) {
     reply = { id: msg.id, error: String((e && e.message) || e) };
+  } finally {
+    if (running.has(msg.client)) running.set(msg.client, running.get(msg.client) - 1);
+    for (const [id, d] of dots) if (d.clients.has(msg.client)) armDot(id, d);
   }
   if (state.port) state.port.postMessage(reply);
 }
@@ -239,8 +244,129 @@ async function getTab(params, client, { check = true } = {}) {
 // ---- presence, sessions and tab groups -------------------------------------------
 
 function touch(tab, client, summary) {
+  markWorking(tab.id, client);
   browser.tabs.sendMessage(tab.id, { op: 'presence', label: sessionLabel(client), summary }, { frameId: 0 }).catch(() => {});
 }
+
+// The flashing dot on the tab a session works in: one tab per session. It stays for a
+// while after the last action, because Claude often thinks between steps, and as long as
+// a command is running (a wait, or a request to the user).
+const DOT_MS = 30000;
+const dots = new Map(); // tab id -> { clients, timer, restore, frames, seen, inTitle }
+const running = new Map(); // client id -> commands in progress
+const ourIcons = new Map(); // icon we made -> the site's icon it stands for
+// Shown when the dot goes away on a page that has no icon of its own.
+const NO_ICON =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" stroke="#8a8a8a" stroke-width="1.2"><circle cx="8" cy="8" r="6.4"/><path d="M1.6 8h12.8M8 1.6c-4 4-4 8.8 0 12.8M8 1.6c4 4 4 8.8 0 12.8"/></svg>',
+  );
+
+function markWorking(tabId, client) {
+  for (const [id, d] of dots) {
+    if (id !== tabId && d.clients.delete(client) && !d.clients.size) dotOff(id);
+  }
+  let d = dots.get(tabId);
+  if (!d) {
+    dots.set(tabId, (d = { clients: new Set(), timer: 0, restore: '', frames: null, seen: false, inTitle: false }));
+    dotShow(tabId);
+  }
+  d.clients.add(client);
+  armDot(tabId, d);
+}
+
+function armDot(tabId, d) {
+  clearTimeout(d.timer);
+  d.timer = setTimeout(() => {
+    if ([...d.clients].some((c) => running.get(c))) armDot(tabId, d);
+    else dotOff(tabId);
+  }, DOT_MS);
+}
+
+function dotOff(tabId) {
+  const d = dots.get(tabId);
+  if (!d) return;
+  dots.delete(tabId);
+  clearTimeout(d.timer);
+  browser.tabs.sendMessage(tabId, { op: 'dot_off' }, { frameId: 0 }).catch(() => {});
+}
+
+function stopWorking(client) {
+  running.delete(client);
+  for (const [id, d] of dots) if (d.clients.delete(client) && !d.clients.size) dotOff(id);
+}
+
+async function dotShow(tabId) {
+  const d = dots.get(tabId);
+  let tab = d && (await browser.tabs.get(tabId).catch(() => null));
+  // A site's icon arrives a moment after the page: wait for it before deciding there is none.
+  for (let i = 0; i < 8 && tab && tab.status === 'complete' && !tab.favIconUrl && !d.frames; i++) {
+    await sleep(200);
+    tab = await browser.tabs.get(tabId).catch(() => null);
+  }
+  if (!tab || dots.get(tabId) !== d || tab.status === 'loading') return; // shown when the page has loaded
+  // The tab may still show one of our icons, from a moment ago: use the site's own.
+  const shown = tab.favIconUrl || '';
+  const icon = ourIcons.has(shown) ? ourIcons.get(shown) : shown;
+  if (!d.frames || icon !== d.restore) {
+    d.restore = icon;
+    d.frames = await dotFrames(icon);
+    for (const f of d.frames) ourIcons.set(f, icon);
+    while (ourIcons.size > 200) ourIcons.delete(ourIcons.keys().next().value);
+  }
+  if (dots.get(tabId) !== d) return;
+  const send = () =>
+    browser.tabs
+      .sendMessage(tabId, { op: 'dot_on', frames: d.frames, restore: d.restore || NO_ICON, inTitle: d.inTitle }, { frameId: 0 })
+      .catch(() => {});
+  await send();
+  if (d.inTitle) return;
+  await sleep(1500);
+  const after = dots.get(tabId) === d && !d.seen && (await browser.tabs.get(tabId).catch(() => null));
+  if (after && after.status === 'complete') {
+    d.inTitle = true; // our icon never showed: the site's policy refused it
+    await send();
+  }
+}
+
+// The tab's icon at 32px with the dot, and without it.
+async function dotFrames(icon) {
+  const canvas = new OffscreenCanvas(32, 32);
+  const ctx = canvas.getContext('2d');
+  const frame = async () => blobToDataUrl(await canvas.convertToBlob({ type: 'image/png' }));
+  try {
+    const img = new Image();
+    img.src = /^data:/i.test(icon) ? icon : NO_ICON;
+    await img.decode();
+    ctx.drawImage(img, 0, 0, 32, 32);
+  } catch {
+    // An icon we can't draw: the dot alone.
+  }
+  const plain = await frame();
+  ctx.beginPath();
+  ctx.arc(21, 21, 11, 0, Math.PI * 2);
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(21, 21, 9, 0, Math.PI * 2);
+  ctx.fillStyle = '#f0561d';
+  ctx.fill();
+  return [await frame(), plain];
+}
+
+browser.tabs.onUpdated.addListener(
+  (tabId, info) => {
+    const d = dots.get(tabId);
+    if (!d) return;
+    if (d.frames && info.favIconUrl === d.frames[0]) d.seen = true;
+    if (info.status === 'loading') d.inTitle = d.seen = false;
+    else if (info.status === 'complete') setTimeout(() => dotShow(tabId), 500);
+  },
+  { properties: ['status', 'favIconUrl'] },
+);
+
+// Titles without the dot a strict page shows in front of them.
+const titleOf = (tab) => (dots.has(tab.id) ? String(tab.title || '').replace(/^[●○] /, '') : tab.title);
 
 // Screenshots and GIF frames are taken without Fox Bridge's own overlay.
 async function withoutOverlay(tabId, fn) {
@@ -285,7 +411,9 @@ async function joinGroup(tab, client) {
       await browser.tabs.group({ groupId: gid, tabIds: [tab.id] });
       return;
     }
-    gid = await browser.tabs.group({ tabIds: [tab.id] });
+    // After an update or reload of the add-on, carry on in the group the session had.
+    const same = (await browser.tabGroups.query({ windowId: tab.windowId })).find((g) => g.title === groupTitle(client));
+    gid = await browser.tabs.group(same ? { groupId: same.id, tabIds: [tab.id] } : { tabIds: [tab.id] });
     s.groups.set(tab.windowId, gid);
     await browser.tabGroups.update(gid, { title: groupTitle(client), color: s.color });
   } catch {
@@ -331,7 +459,7 @@ async function openTab({ url, container, active = true }, client) {
   const t = await browser.tabs.get(tab.id).catch(() => tab);
   touch(t, client);
   const note = url ? await reachNote(t.id) : '';
-  return { tab: t, text: `Opened tab ${t.id} in ${await containerLabel(t)}: ${t.url}\nTitle: ${t.title}\nIt is now this session's current tab.${note}` };
+  return { tab: t, text: `Opened tab ${t.id} in ${await containerLabel(t)}: ${t.url}\nTitle: ${titleOf(t)}\nIt is now this session's current tab.${note}` };
 }
 
 // ---- site permissions -----------------------------------------------------------------
@@ -536,8 +664,13 @@ async function frameCall(tabId, frameId, msg) {
 
 // Firefox shows some http(s) responses in its own privileged viewers (JSON, PDF, plain
 // images and media) where no extension can run, though the tab keeps the site's URL.
+const MOZILLA_SITES = /(^|\.)(addons\.mozilla\.org|addons\.cdn\.mozilla\.net|accounts\.firefox\.com|accounts-static\.cdn\.mozilla\.net|content\.cdn\.mozilla\.net|support\.mozilla\.org|sync\.services\.mozilla\.com)$/;
+
 async function unreachableHint(tabId) {
   const tab = await browser.tabs.get(tabId).catch(() => null);
+  if (tab && MOZILLA_SITES.test(hostOf(tab.url) || '')) {
+    return `Firefox keeps extensions off ${hostOf(tab.url)}, one of Mozilla's protected sites. computer screenshot still works there; ask the user to do anything else on it.`;
+  }
   if (tab && /^https?:/i.test(tab.url || '')) {
     return (
       `The tab is at ${tab.url}, so Firefox is most likely showing it in one of its built-in viewers ` +
@@ -787,6 +920,7 @@ async function openLinkTab(tab, url, client) {
   adopt(t, client);
   await joinGroup(t, client);
   await waitForLoad(t.id, 20000);
+  touch(t, client);
   return t.id;
 }
 
@@ -951,7 +1085,7 @@ const COMMANDS = {
         mineGroups.has(t.groupId) && "in this session's group",
         t.incognito && 'private',
       ].filter(Boolean);
-      return `tabId=${t.id} window=${t.windowId} container="${c}"${g}${flags.length ? ` [${flags.join(', ')}]` : ''}\n  title: ${t.title}\n  url: ${t.url}`;
+      return `tabId=${t.id} window=${t.windowId} container="${c}"${g}${flags.length ? ` [${flags.join(', ')}]` : ''}\n  title: ${titleOf(t)}\n  url: ${t.url}`;
     });
     let out = `${created}This session's tab group: "${groupTitle(client)}".\n${lines.join('\n') || 'No tabs.'}`;
     if (mine == null) out += '\n(This session has no current tab yet: open one with tabs_create or navigate {newTab: true}, or pass a tabId.)';
@@ -966,7 +1100,8 @@ const COMMANDS = {
     if (tabId == null) throw new Error('tabId is required.');
     const t = await browser.tabs.update(tabId, { active: true });
     adopt(t, client);
-    return `Tab ${t.id} (${await containerLabel(t)}) is now this session's current tab: ${t.title}\n${t.url}`;
+    touch(t, client);
+    return `Tab ${t.id} (${await containerLabel(t)}) is now this session's current tab: ${titleOf(t)}\n${t.url}`;
   },
 
   async tabs_close({ tabId }) {
@@ -992,7 +1127,7 @@ const COMMANDS = {
     else await browser.tabs.update(tab.id, { url: normalizeUrl(u) });
     await loaded;
     const t = await browser.tabs.get(tab.id);
-    return `Tab ${t.id} (${await containerLabel(t)}) is at ${t.url}\nTitle: ${t.title}${await reachNote(t.id)}`;
+    return `Tab ${t.id} (${await containerLabel(t)}) is at ${t.url}\nTitle: ${titleOf(t)}${await reachNote(t.id)}`;
   },
 
   async computer(p, client) {
@@ -1080,7 +1215,7 @@ const COMMANDS = {
       const r = await pageCall(tab, { ...opts, refId: p.ref_id, maxChars: max }, frameOfRef(p.ref_id));
       return r.text;
     }
-    let out = `Tab ${tab.id} (${await containerLabel(tab)}): ${tab.title}\n${tab.url}\n`;
+    let out = `Tab ${tab.id} (${await containerLabel(tab)}): ${titleOf(tab)}\n${tab.url}\n`;
     for (const f of await allFrames(tab.id)) {
       if (out.length >= max) break;
       const r = await frameCall(tab.id, f.frameId, { ...opts, maxChars: max - out.length }).catch(() => null);
@@ -1296,7 +1431,7 @@ const COMMANDS = {
         stopped: 'The user pressed Stop.',
       }[answer] || `Answer: ${answer}`;
     const t = await browser.tabs.get(tab.id).catch(() => null);
-    return said + (t ? `\nThe tab is at ${t.url}\nTitle: ${t.title}` : '');
+    return said + (t ? `\nThe tab is at ${t.url}\nTitle: ${titleOf(t)}` : '');
   },
 
   // switch_browser: wait for the user to pick this Firefox from the toolbar popup.
@@ -1334,6 +1469,7 @@ function popupState() {
 function setPaused(paused, reason) {
   state.paused = !!paused;
   state.pauseReason = paused ? reason || 'toolbar' : '';
+  if (paused) for (const id of [...dots.keys()]) dotOff(id);
   browser.storage.local.set({ paused: state.paused, pauseReason: state.pauseReason });
   badge();
 }
@@ -1464,6 +1600,7 @@ browser.tabs.onRemoved.addListener((id) => {
   shots.delete(id);
   agentTabs.delete(id);
   finishBanner(id, 'closed');
+  dotOff(id);
   for (const [c, t] of sessionTab) if (t === id) sessionTab.delete(c);
 });
 
